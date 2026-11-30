@@ -1,0 +1,348 @@
+use std::net::IpAddr;
+use std::time::Duration;
+
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use iploc::cli::IpFamilyFilter;
+use iploc::discovery::{DiscoveryEndpoint, DiscoveryFormat, discover_with_endpoints};
+use iploc::providers::GeoProvider;
+use iploc::providers::extra::{DbIpProvider, IpGuideProvider, IpLocateProvider, IpQueryProvider};
+use iploc::providers::geojs::GeoJsProvider;
+use iploc::providers::ip_api::IpApiProvider;
+use iploc::providers::ip2location::Ip2LocationProvider;
+use iploc::providers::ipinfo::IpInfoProvider;
+use iploc::providers::ipsb::IpSbProvider;
+use iploc::providers::ipwhois::IpWhoisProvider;
+
+#[tokio::test]
+async fn all_ten_providers_parse_real_schemas() {
+    let server = MockServer::start().await;
+    let ip: IpAddr = "108.165.201.139".parse().unwrap();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/json/108.165.201.139"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status":"success","country":"Japan","countryCode":"JP","regionName":"Tokyo",
+            "city":"Tokyo","zip":"100-0001","lat":35.6836,"lon":139.7492,"timezone":"Asia/Tokyo",
+            "isp":"Ace Data Centers","org":"InterLIR LLC","as":"AS206264 Amarutu Technology Ltd",
+            "reverse":"jp1.com","mobile":false,"proxy":true,"hosting":true
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/geoip/108.165.201.139"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "region":"Tokyo","organization":"Ace Data Centers II","isp":"Ace Data Centers II",
+            "city":"Tokyo","asn_organization":"Amarutu Technology Ltd","postal_code":"100-0001",
+            "asn":206264,"latitude":35.6836,"country":"Japan","timezone":"Asia/Tokyo",
+            "country_code":"JP","longitude":139.7492
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/ip/geo/108.165.201.139.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "asn":206264,"city":"Tokyo","country":"Japan","country_code":"JP",
+            "latitude":"35.6836","longitude":"139.7492","organization":"AS206264 Amarutu Technology Ltd",
+            "organization_name":"Amarutu Technology Ltd","region":"Tokyo","timezone":"Asia/Tokyo"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/108.165.201.139/json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ip":"108.165.201.139","hostname":"jp1.com","city":"Orem","region":"Utah",
+            "country":"US","loc":"40.2972,-111.6705","org":"AS206264 Amarutu Technology Ltd",
+            "postal":"84097","timezone":"America/Denver"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/108.165.201.139"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ip":"108.165.201.139","success":true,"country":"United States","country_code":"US",
+            "region":"Utah","city":"Provo-Orem","latitude":40.2794,"longitude":-111.7179,"postal":"84058",
+            "connection":{"asn":206264,"org":"InterLIR LLC","isp":"Amarutu Technology Ltd"},
+            "timezone":{"id":"America/Denver"}
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ip":"108.165.201.139","country_code":"US","country_name":"United States of America",
+            "region_name":"Utah","city_name":"Orem","latitude":40.29688,"longitude":-111.6948,
+            "zip_code":"84057","asn":"206264","as":"Amarutu Technology Ltd","is_proxy":false
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v2/free/108.165.201.139"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "countryCode":"US","countryName":"United States","stateProv":"Utah","city":"Orem"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/108.165.201.139.ipguide"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+
+    let server_ipguide = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/108.165.201.139"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "network":{"autonomous_system":{"asn":206264,"organization":"Amarutu Technology Ltd"}},
+            "location":{"city":"Tokyo","country":"Japan","timezone":"Asia/Tokyo","latitude":35.6836,"longitude":139.7492}
+        })))
+        .mount(&server_ipguide)
+        .await;
+
+    let server_ipquery = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/108.165.201.139"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "isp":{"asn":"AS206264","org":"Amarutu Technology Ltd","isp":"Amarutu Technology Ltd"},
+            "location":{"country":"United States","country_code":"US","city":"Orem","state":"Utah","zipcode":"","latitude":40.3111,"longitude":-111.7034,"timezone":"America/Denver"},
+            "risk":{"is_mobile":false,"is_vpn":false,"is_proxy":false,"is_datacenter":false}
+        })))
+        .mount(&server_ipquery)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/lookup/108.165.201.139"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "country":"United States","country_code":"US","city":"Orem","subdivision":"Utah",
+            "postal_code":"84057","latitude":40.2969,"longitude":-111.6946,"time_zone":"America/Denver",
+            "asn":{"asn":"AS206264","name":"Amarutu Technology Ltd","type":"isp"},
+            "privacy":{"is_hosting":true,"is_proxy":false,"is_vpn":true}
+        })))
+        .mount(&server)
+        .await;
+
+    let base = server.uri();
+    let r_ip_api = IpApiProvider {
+        base_url: base.clone(),
+    }
+    .lookup(&client, ip)
+    .await;
+    assert!(r_ip_api.ok);
+    assert_eq!(r_ip_api.country_code.as_deref(), Some("JP"));
+    assert_eq!(r_ip_api.asn, Some(206264));
+    assert_eq!(r_ip_api.flags.proxy, Some(true));
+
+    let r_ipsb = IpSbProvider {
+        base_url: base.clone(),
+    }
+    .lookup(&client, ip)
+    .await;
+    assert!(r_ipsb.ok);
+    assert_eq!(r_ipsb.country_code.as_deref(), Some("JP"));
+
+    let r_geojs = GeoJsProvider {
+        base_url: base.clone(),
+    }
+    .lookup(&client, ip)
+    .await;
+    assert!(r_geojs.ok);
+    assert!((r_geojs.latitude.unwrap() - 35.6836).abs() < 1e-4);
+
+    let r_ipinfo = IpInfoProvider {
+        base_url: base.clone(),
+        token: None,
+    }
+    .lookup(&client, ip)
+    .await;
+    assert!(r_ipinfo.ok);
+    assert_eq!(r_ipinfo.country_code.as_deref(), Some("US"));
+    assert_eq!(r_ipinfo.country.as_deref(), Some("United States"));
+    assert_eq!(r_ipinfo.city.as_deref(), Some("Orem"));
+
+    let r_ipwhois = IpWhoisProvider {
+        base_url: base.clone(),
+    }
+    .lookup(&client, ip)
+    .await;
+    assert!(r_ipwhois.ok);
+    assert_eq!(r_ipwhois.city.as_deref(), Some("Provo-Orem"));
+
+    let r_ip2loc = Ip2LocationProvider {
+        base_url: base.clone(),
+        key: None,
+    }
+    .lookup(&client, ip)
+    .await;
+    assert!(r_ip2loc.ok);
+    assert_eq!(r_ip2loc.asn, Some(206264));
+
+    let r_dbip = DbIpProvider {
+        base_url: base.clone(),
+    }
+    .lookup(&client, ip)
+    .await;
+    assert!(r_dbip.ok);
+    assert_eq!(r_dbip.city.as_deref(), Some("Orem"));
+
+    let r_ipguide = IpGuideProvider {
+        base_url: server_ipguide.uri(),
+    }
+    .lookup(&client, ip)
+    .await;
+    assert!(r_ipguide.ok);
+    assert_eq!(r_ipguide.country_code.as_deref(), Some("JP"));
+
+    let r_ipquery = IpQueryProvider {
+        base_url: server_ipquery.uri(),
+    }
+    .lookup(&client, ip)
+    .await;
+    assert!(r_ipquery.ok);
+    assert_eq!(r_ipquery.country_code.as_deref(), Some("US"));
+
+    let r_iplocate = IpLocateProvider { base_url: base }
+        .lookup(&client, ip)
+        .await;
+    assert!(r_iplocate.ok);
+    assert_eq!(r_iplocate.flags.vpn, Some(true));
+    assert_eq!(r_iplocate.flags.hosting, Some(true));
+}
+
+#[tokio::test]
+async fn handles_geojs_nil_coords_rate_limits_timeouts_and_no_secret_leak() {
+    let server = MockServer::start().await;
+    let ip: IpAddr = "1.1.1.1".parse().unwrap();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(200))
+        .build()
+        .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/v1/ip/geo/1.1.1.1.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "asn":13335,"ip":"1.1.1.1","latitude":"nil","longitude":"nil","organization":"AS13335 Cloudflare, Inc."
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/1.1.1.1/json"))
+        .respond_with(ResponseTemplate::new(429))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(600))
+                .set_body_string("{}"),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/geoip/1.1.1.1"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>bad gateway</html>"))
+        .mount(&server)
+        .await;
+
+    let r_geojs = GeoJsProvider {
+        base_url: server.uri(),
+    }
+    .lookup(&client, ip)
+    .await;
+    assert!(!r_geojs.ok);
+    assert_eq!(r_geojs.latitude, None);
+
+    let r_429 = IpInfoProvider {
+        base_url: server.uri(),
+        token: Some("super_secret_token".into()),
+    }
+    .lookup(&client, ip)
+    .await;
+    assert!(!r_429.ok);
+    assert_eq!(r_429.error.as_deref(), Some("rate limited (HTTP 429)"));
+    assert!(!r_429.error.unwrap().contains("super_secret_token"));
+
+    let r_timeout = Ip2LocationProvider {
+        base_url: server.uri(),
+        key: Some("secret_ip2loc_key".into()),
+    }
+    .lookup(&client, ip)
+    .await;
+    assert!(!r_timeout.ok);
+    assert_eq!(r_timeout.error.as_deref(), Some("timeout"));
+    assert!(!r_timeout.error.unwrap().contains("secret_ip2loc_key"));
+
+    let r_html = IpSbProvider {
+        base_url: server.uri(),
+    }
+    .lookup(&client, ip)
+    .await;
+    assert!(!r_html.ok);
+    assert_eq!(r_html.error.as_deref(), Some("invalid JSON response"));
+}
+
+#[tokio::test]
+async fn discovery_falls_back_across_endpoints() {
+    let server = MockServer::start().await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/err"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/portal"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>Login</html>"))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/trace"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("fl=1\nip=34.122.135.21\ncolo=ORD\n"),
+        )
+        .mount(&server)
+        .await;
+
+    let base = server.uri();
+    let v4_eps = vec![
+        DiscoveryEndpoint {
+            url: format!("{base}/err"),
+            format: DiscoveryFormat::PlainText,
+        },
+        DiscoveryEndpoint {
+            url: format!("{base}/portal"),
+            format: DiscoveryFormat::PlainText,
+        },
+        DiscoveryEndpoint {
+            url: format!("{base}/trace"),
+            format: DiscoveryFormat::CloudflareTrace,
+        },
+    ];
+
+    let res = discover_with_endpoints(IpFamilyFilter::V4Only, &client, &client, &v4_eps, &[], 1500)
+        .await
+        .unwrap();
+    assert_eq!(res.v4, Some("34.122.135.21".parse().unwrap()));
+    assert!(res.v6.is_none());
+}
