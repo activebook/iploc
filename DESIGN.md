@@ -53,7 +53,7 @@ iploc [OPTIONS] [TARGETS]...
 | `--short` | `-s` | off | Compact single-line output per IP (ideal for scripts/prompts). Mutually exclusive with `--json`. |
 | `--json` | `-j` | off | Structured JSON output to `stdout`. Mutually exclusive with `--short`. |
 | `--ip-only` | | off | Print discovered public exit IP(s) only and skip geolocation lookups. |
-| `--providers <LIST>` | `-p` | default 6 | Comma-separated provider IDs (e.g., `ip-api,ipinfo,ipsb,geojs,ipwhois,ip2location`) or `all`. |
+| `--providers <LIST>` | `-p` | default 8 | Comma-separated provider IDs (e.g., `ip-api,ipinfo,ipsb,geojs,ipguide,ipwhois,ip2location,iplocate`) or `all` (`ipgeolocation` auto-joins if `IPGEOLOCATION_KEY` is set). |
 | `--timeout <MS>` | `-t` | `3000` | Per-provider HTTP request timeout in milliseconds (`--deep` defaults to `5000` for RDAP/BGP if unset). |
 | `--proxy <URL>` | | env | Route requests through an explicit HTTP, HTTPS, or SOCKS5 proxy (overrides `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`). |
 | `--no-proxy` | | off | Ignore all system/environment proxies to inspect the direct connection. |

@@ -12,9 +12,11 @@ fn list_providers_prints_all_and_exits_zero() {
         .assert()
         .success()
         .stdout(predicate::str::contains("ip-api"))
+        .stdout(predicate::str::contains("ipguide"))
+        .stdout(predicate::str::contains("iplocate"))
+        .stdout(predicate::str::contains("ipgeolocation"))
         .stdout(predicate::str::contains("ipinfo"))
-        .stdout(predicate::str::contains("ip2location"))
-        .stdout(predicate::str::contains("iplocate"));
+        .stdout(predicate::str::contains("ip2location"));
 }
 
 #[test]

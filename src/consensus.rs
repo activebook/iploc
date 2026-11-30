@@ -8,11 +8,12 @@ const PROVIDER_PRIORITY: &[&str] = &[
     "ip-api",
     "ipsb",
     "geojs",
-    "ip2location",
-    "ipwhois",
     "ipguide",
-    "ipquery",
+    "ipgeolocation",
+    "ip2location",
     "iplocate",
+    "ipwhois",
+    "ipquery",
     "dbip",
 ];
 

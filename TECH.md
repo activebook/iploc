@@ -68,7 +68,8 @@ iploc/
 │   │   ├── ipinfo.rs              # ipinfo.io (supports IPINFO_TOKEN)
 │   │   ├── ipwhois.rs             # ipwho.is
 │   │   ├── ip2location.rs         # api.ip2location.io (supports IP2LOCATION_KEY)
-│   │   └── extra.rs               # Optional providers: dbip, ipguide, ipquery, iplocate
+│   │   ├── ipgeolocation.rs       # api.ipgeolocation.io v3 (auto-enabled by IPGEOLOCATION_KEY)
+│   │   └── extra.rs               # ipguide, iplocate, dbip, ipquery
 │   ├── deep/
 │   │   ├── mod.rs                 # Deep verification orchestrator + verdict synthesizer
 │   │   ├── rdap.rs                # rdap.org lookup, parent traversal (rel="up"), org/dates
@@ -186,25 +187,26 @@ pub trait GeoProvider: Send + Sync {
 ```
 Each provider struct stores `base_url: String` (defaulting to the production URL, overridable in tests for `wiremock`).
 
-### Default 6 Providers (Balanced Across Independent Pipelines)
+### Default 8 Keyless Providers (Balanced 4 vs 4 Across Pipelines)
 
 | ID | Pipeline | Endpoint (Verified Live) | Notes & Field Mapping |
 | :--- | :--- | :--- | :--- |
 | `ip-api` | `MaxmindHybrid` | `http://ip-api.com/json/{ip}?fields=status,message,country,countryCode,regionName,city,zip,lat,lon,timezone,isp,org,as,reverse,mobile,proxy,hosting,query` | Free tier is **HTTP** (not HTTPS). Check `status == "success"`. Parse `as` (`"AS206264 ..."`) for ASN. Rich `proxy`/`hosting`/`mobile`/`reverse` flags. |
 | `ipsb` | `Maxmind` | `https://api.ip.sb/geoip/{ip}` | HTTPS. Fields: `country_code`, `country`, `region`, `city`, `postal_code`, `latitude`, `longitude`, `timezone`, `asn` (int), `asn_organization`, `isp`, `organization`. |
 | `geojs` | `Maxmind` | `https://get.geojs.io/v1/ip/geo/{ip}.json` | HTTPS. `latitude` and `longitude` are **strings**—parse to `f64`. `asn` is int; `organization_name` for org. |
+| `ipguide` | `BgpHybrid` | `https://ip.guide/{ip}` | HTTPS. Nested `network.autonomous_system.{asn, organization}` and `location.{country, city, latitude, longitude, timezone}`. |
 | `ipinfo` | `ProbeHybrid` | `https://ipinfo.io/{ip}/json` | HTTPS. Optional `Authorization: Bearer $IPINFO_TOKEN`. `country` is 2-letter ISO code (`"US"`). `loc` is `"lat,lon"` string. `org` is `"AS206264 Amarutu Technology Ltd"` (split ASN & org). `hostname` is rDNS. |
 | `ipwhois` | `WhoisGeofeed` | `https://ipwho.is/{ip}` | HTTPS. Check `success == true`. Nested `connection.{asn, org, isp}` and `timezone.id`. |
 | `ip2location` | `IndependentDb` | `https://api.ip2location.io/?ip={ip}` (+ `&key=$IP2LOCATION_KEY` if set) | HTTPS. Fields: `country_code`, `country_name`, `region_name`, `city_name`, `zip_code`, `latitude`, `longitude`, `asn` (string), `as`, `is_proxy`. |
+| `iplocate` | `WhoisGeofeed` | `https://www.iplocate.io/api/lookup/{ip}` | HTTPS. Nested `asn.*`, `privacy.{is_hosting, is_proxy, is_vpn}`. |
 
-### Optional Extra Providers (`--providers all` or explicit name)
+### Auto-Enabled Keyed & Optional Extra Providers
 
-| ID | Pipeline | Endpoint | Notes |
-| :--- | :--- | :--- | :--- |
-| `dbip` | `WhoisGeofeed` | `https://api.db-ip.com/v2/free/{ip}` | `countryCode`, `countryName`, `stateProv`, `city`. |
-| `ipguide` | `BgpHybrid` | `https://ip.guide/{ip}` | Nested `network.autonomous_system.{asn, organization}` and `location.{country, city, latitude, longitude, timezone}`. |
-| `ipquery` | `WhoisGeofeed` | `https://api.ipquery.io/{ip}` | Nested `isp.{asn, org, isp}`, `location.*`, `risk.{is_vpn, is_proxy, is_datacenter, is_mobile}`. |
-| `iplocate` | `WhoisGeofeed` | `https://www.iplocate.io/api/lookup/{ip}` | Nested `asn.*`, `privacy.{is_hosting, is_proxy, is_vpn}`. |
+| ID | Tier | Pipeline | Endpoint | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| `ipgeolocation` | Auto-keyed | `IndependentDb` | `https://api.ipgeolocation.io/v3/ipgeo?apiKey=$IPGEOLOCATION_KEY&ip={ip}` | Auto-joins default runs when `IPGEOLOCATION_KEY` is set; dormant when unset. |
+| `dbip` | Extra | `WhoisGeofeed` | `https://api.db-ip.com/v2/free/{ip}` | `countryCode`, `countryName`, `stateProv`, `city`. |
+| `ipquery` | Extra | `WhoisGeofeed` | `https://api.ipquery.io/{ip}` | Nested `isp.{asn, org, isp}`, `location.*`, `risk.{is_vpn, is_proxy, is_datacenter, is_mobile}`. |
 
 **HTTP User-Agent**: Always send a clean User-Agent (`iploc/<version>`) and `Accept: application/json`. Never retry 429s in a tight loop; fail fast and record `"rate limited (HTTP 429)"`.
 

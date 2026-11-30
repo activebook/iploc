@@ -49,9 +49,19 @@ pub fn format_provider_list() -> String {
     let providers = providers::all_providers();
     let mut out = String::from("Supported GeoIP providers:\n\n");
     for p in &providers {
-        let tier = if p.is_default() { "default" } else { "extra" };
+        let tier = if p.is_default() {
+            "default"
+        } else if p.is_keyed() {
+            if p.is_auto_enabled() {
+                "keyed:on"
+            } else {
+                "keyed"
+            }
+        } else {
+            "extra"
+        };
         out.push_str(&format!(
-            "  {:<13} [{:<7}] {:<15} {}\n",
+            "  {:<14} [{:<8}] {:<15} {}\n",
             p.id(),
             tier,
             p.pipeline().label(),

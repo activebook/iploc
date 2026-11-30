@@ -161,7 +161,7 @@ impl GeoProvider for IpGuideProvider {
     }
 
     fn is_default(&self) -> bool {
-        false
+        true
     }
 
     fn lookup<'a>(
@@ -185,7 +185,9 @@ impl GeoProvider for IpGuideProvider {
                 .unwrap_or((None, None));
             let loc = data.location;
             let country = loc.as_ref().and_then(|l| clean_opt_str(l.country.clone()));
-            let country_code = country.as_deref().and_then(country_code_from_name);
+            let country_code = country
+                .as_deref()
+                .and_then(crate::countries::country_code_from_name);
             let city = loc.as_ref().and_then(|l| clean_opt_str(l.city.clone()));
             let ok = country_code.is_some() || country.is_some();
 
@@ -221,28 +223,6 @@ impl GeoProvider for IpGuideProvider {
             }
         })
     }
-}
-
-fn country_code_from_name(name: &str) -> Option<String> {
-    let trimmed = name.trim();
-    if trimmed.len() == 2 && trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return Some(trimmed.to_ascii_uppercase());
-    }
-    // Check common country names against our ISO table via known aliases + exact match
-    if trimmed.eq_ignore_ascii_case("United States of America") {
-        return Some("US".to_string());
-    }
-    for code in [
-        "AU", "BR", "CA", "CH", "CN", "DE", "ES", "FR", "GB", "HK", "ID", "IN", "IT", "JP", "KR",
-        "MX", "NL", "NO", "NZ", "PL", "RU", "SE", "SG", "TH", "TR", "TW", "UA", "US", "VN", "ZA",
-    ] {
-        if let Some(full) = country_name_from_alpha2(code)
-            && full.eq_ignore_ascii_case(trimmed)
-        {
-            return Some(code.to_string());
-        }
-    }
-    None
 }
 
 // --- ipquery ---
@@ -450,7 +430,7 @@ impl GeoProvider for IpLocateProvider {
     }
 
     fn is_default(&self) -> bool {
-        false
+        true
     }
 
     fn lookup<'a>(

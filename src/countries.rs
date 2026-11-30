@@ -14,20 +14,34 @@ pub fn country_from_iso_numeric(num: u16) -> Option<(&'static str, &'static str)
         .map(|(a2, _, name)| (*a2, *name))
 }
 
-pub fn is_known_country_name(candidate: &str) -> bool {
+pub fn country_code_from_name(candidate: &str) -> Option<String> {
     let trimmed = candidate.trim();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
     if trimmed.len() == 2 && country_name_from_alpha2(trimmed).is_some() {
-        return true;
+        return Some(trimmed.to_ascii_uppercase());
     }
-    COUNTRIES
+    if let Some((a2, _, _)) = COUNTRIES
         .iter()
-        .any(|(_, _, name)| name.eq_ignore_ascii_case(trimmed))
-        || trimmed.eq_ignore_ascii_case("United States of America")
-        || trimmed.eq_ignore_ascii_case("Korea, Republic of")
-        || trimmed.eq_ignore_ascii_case("Russian Federation")
+        .find(|(_, _, name)| name.eq_ignore_ascii_case(trimmed))
+    {
+        return Some((*a2).to_string());
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "united states of america" => Some("US".to_string()),
+        "the netherlands" => Some("NL".to_string()),
+        "czech republic" => Some("CZ".to_string()),
+        "korea, republic of" | "republic of korea" => Some("KR".to_string()),
+        "russian federation" => Some("RU".to_string()),
+        "viet nam" => Some("VN".to_string()),
+        "türkiye" | "turkiye" => Some("TR".to_string()),
+        _ => None,
+    }
+}
+
+pub fn is_known_country_name(candidate: &str) -> bool {
+    country_code_from_name(candidate).is_some()
 }
 
 const COUNTRIES: &[(&str, u16, &str)] = &[

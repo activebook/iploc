@@ -62,7 +62,7 @@ pub struct Cli {
     #[arg(long = "ip-only", conflicts_with_all = ["short", "json"])]
     pub ip_only: bool,
 
-    /// Comma-separated provider IDs or 'all' (default: 6 balanced providers)
+    /// Comma-separated provider IDs or 'all' (default: 8 balanced providers + keyed if configured)
     #[arg(short = 'p', long = "providers", value_name = "LIST")]
     pub providers: Option<String>,
 

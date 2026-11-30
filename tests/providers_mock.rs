@@ -1,7 +1,7 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use iploc::cli::IpFamilyFilter;
@@ -11,6 +11,7 @@ use iploc::providers::extra::{DbIpProvider, IpGuideProvider, IpLocateProvider, I
 use iploc::providers::geojs::GeoJsProvider;
 use iploc::providers::ip_api::IpApiProvider;
 use iploc::providers::ip2location::Ip2LocationProvider;
+use iploc::providers::ipgeolocation::IpGeolocationProvider;
 use iploc::providers::ipinfo::IpInfoProvider;
 use iploc::providers::ipsb::IpSbProvider;
 use iploc::providers::ipwhois::IpWhoisProvider;
@@ -345,4 +346,91 @@ async fn discovery_falls_back_across_endpoints() {
         .unwrap();
     assert_eq!(res.v4, Some("34.122.135.21".parse().unwrap()));
     assert!(res.v6.is_none());
+}
+
+#[tokio::test]
+async fn ipgeolocation_v3_parses_schema_respects_key_and_never_leaks_secret() {
+    let server = MockServer::start().await;
+    let ip: IpAddr = "108.165.201.139".parse().unwrap();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/v3/ipgeo"))
+        .and(query_param("apiKey", "good_secret_key"))
+        .and(query_param("ip", "108.165.201.139"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ip": "108.165.201.139",
+            "location": {
+                "country_code2": "JP",
+                "country_name": "Japan",
+                "state_prov": "Tokyo",
+                "city": "Tokyo",
+                "zipcode": "100-0001",
+                "latitude": "35.68360",
+                "longitude": "139.74920"
+            },
+            "asn": {
+                "as_number": "AS206264",
+                "organization": "Amarutu Technology Ltd",
+                "type": "HOSTING"
+            },
+            "company": {
+                "name": "Amarutu Technology Ltd",
+                "type": "HOSTING"
+            },
+            "time_zone": {
+                "name": "Asia/Tokyo"
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v3/ipgeo"))
+        .and(query_param("apiKey", "bad_secret_key"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+            "message": "Invalid API key"
+        })))
+        .mount(&server)
+        .await;
+
+    let without_key = IpGeolocationProvider {
+        base_url: server.uri(),
+        api_key: None,
+    };
+    assert!(!without_key.is_default());
+    assert!(without_key.is_keyed());
+    assert!(!without_key.is_auto_enabled());
+    let missing_res = without_key.lookup(&client, ip).await;
+    assert!(!missing_res.ok);
+    assert_eq!(
+        missing_res.error.as_deref(),
+        Some("missing IPGEOLOCATION_KEY env var")
+    );
+
+    let with_key = IpGeolocationProvider {
+        base_url: server.uri(),
+        api_key: Some("good_secret_key".to_string()),
+    };
+    assert!(!with_key.is_default());
+    assert!(with_key.is_auto_enabled());
+    let ok_res = with_key.lookup(&client, ip).await;
+    assert!(ok_res.ok);
+    assert_eq!(ok_res.country_code.as_deref(), Some("JP"));
+    assert_eq!(ok_res.city.as_deref(), Some("Tokyo"));
+    assert_eq!(ok_res.asn, Some(206264));
+    assert_eq!(ok_res.flags.hosting, Some(true));
+    assert!((ok_res.latitude.unwrap() - 35.6836).abs() < 1e-4);
+
+    let bad_key = IpGeolocationProvider {
+        base_url: server.uri(),
+        api_key: Some("bad_secret_key".to_string()),
+    };
+    let err_res = bad_key.lookup(&client, ip).await;
+    assert!(!err_res.ok);
+    assert_eq!(err_res.error.as_deref(), Some("HTTP 401"));
+    assert!(!err_res.error.unwrap().contains("bad_secret_key"));
 }

@@ -15,6 +15,7 @@ pub mod extra;
 pub mod geojs;
 pub mod ip2location;
 pub mod ip_api;
+pub mod ipgeolocation;
 pub mod ipinfo;
 pub mod ipsb;
 pub mod ipwhois;
@@ -24,6 +25,12 @@ pub trait GeoProvider: Send + Sync {
     fn pipeline(&self) -> PipelineKind;
     fn description(&self) -> &'static str;
     fn is_default(&self) -> bool;
+    fn is_keyed(&self) -> bool {
+        false
+    }
+    fn is_auto_enabled(&self) -> bool {
+        self.is_default()
+    }
     fn lookup<'a>(
         &'a self,
         client: &'a Client,
@@ -36,13 +43,14 @@ pub fn all_providers() -> Vec<Box<dyn GeoProvider>> {
         Box::new(ip_api::IpApiProvider::default()),
         Box::new(ipsb::IpSbProvider::default()),
         Box::new(geojs::GeoJsProvider::default()),
+        Box::new(extra::IpGuideProvider::default()),
         Box::new(ipinfo::IpInfoProvider::default()),
         Box::new(ipwhois::IpWhoisProvider::default()),
         Box::new(ip2location::Ip2LocationProvider::default()),
-        Box::new(extra::DbIpProvider::default()),
-        Box::new(extra::IpGuideProvider::default()),
-        Box::new(extra::IpQueryProvider::default()),
         Box::new(extra::IpLocateProvider::default()),
+        Box::new(ipgeolocation::IpGeolocationProvider::default()),
+        Box::new(extra::DbIpProvider::default()),
+        Box::new(extra::IpQueryProvider::default()),
     ]
 }
 
@@ -51,7 +59,10 @@ pub fn resolve_provider_selection(
 ) -> Result<Vec<Box<dyn GeoProvider>>, IplocError> {
     let available = all_providers();
     let Some(raw) = spec else {
-        return Ok(available.into_iter().filter(|p| p.is_default()).collect());
+        return Ok(available
+            .into_iter()
+            .filter(|p| p.is_auto_enabled())
+            .collect());
     };
 
     let trimmed = raw.trim();
@@ -177,6 +188,19 @@ pub fn parse_opt_f64_str(s: Option<&str>) -> Option<f64> {
     trimmed.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+pub fn deserialize_opt_f64_lenient<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let val: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    Ok(match val {
+        Some(serde_json::Value::Number(n)) => n.as_f64().filter(|v| v.is_finite()),
+        Some(serde_json::Value::String(s)) => parse_opt_f64_str(Some(&s)),
+        _ => None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,15 +208,23 @@ mod tests {
     #[test]
     fn resolves_default_and_custom_provider_lists() {
         let defs = resolve_provider_selection(None).unwrap();
-        assert_eq!(defs.len(), 6);
+        let default_ids: Vec<&str> = defs.iter().map(|p| p.id()).collect();
+        // 8 keyless defaults (plus ipgeolocation if IPGEOLOCATION_KEY is set in env)
+        assert!(default_ids.len() >= 8);
+        assert!(default_ids.contains(&"ipguide"));
+        assert!(default_ids.contains(&"iplocate"));
 
         let all = resolve_provider_selection(Some("all")).unwrap();
-        assert_eq!(all.len(), 10);
+        assert_eq!(all.len(), 11);
 
         let custom = resolve_provider_selection(Some("ipinfo, ip-api, ipinfo")).unwrap();
         assert_eq!(custom.len(), 2);
         assert_eq!(custom[0].id(), "ipinfo");
         assert_eq!(custom[1].id(), "ip-api");
+
+        let keyed = resolve_provider_selection(Some("ipgeolocation")).unwrap();
+        assert_eq!(keyed.len(), 1);
+        assert_eq!(keyed[0].id(), "ipgeolocation");
 
         assert!(resolve_provider_selection(Some("nonexistent")).is_err());
         assert!(resolve_provider_selection(Some("")).is_err());
