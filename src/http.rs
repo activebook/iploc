@@ -29,6 +29,16 @@ pub fn build_http_client(
         .timeout(Duration::from_millis(timeout_ms))
         .connect_timeout(Duration::from_millis(timeout_ms.min(2500)));
 
+    #[cfg(target_os = "android")]
+    {
+        // Standalone Android/Termux CLI binaries have no JVM Context for rustls-platform-verifier.
+        let certs: Vec<reqwest::Certificate> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok())
+            .collect();
+        builder = builder.tls_certs_only(certs);
+    }
+
     match proxy_mode {
         ProxyMode::SystemEnv => {}
         ProxyMode::None => {

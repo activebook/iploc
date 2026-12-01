@@ -1,9 +1,10 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use hickory_resolver::TokioResolver;
+use hickory_resolver::config::LookupIpStrategy;
 use tokio::net::TcpStream;
 
+use crate::build_dns_resolver;
 use crate::model::NetworkProbeInfo;
 
 pub async fn probe_network(ip: IpAddr, timeout_ms: u64) -> NetworkProbeInfo {
@@ -22,8 +23,7 @@ pub async fn probe_network(ip: IpAddr, timeout_ms: u64) -> NetworkProbeInfo {
 }
 
 pub async fn lookup_ptr(ip: IpAddr, timeout: Duration) -> Option<String> {
-    let builder = TokioResolver::builder_tokio().ok()?;
-    let resolver = builder.build().ok()?;
+    let resolver = build_dns_resolver(LookupIpStrategy::Ipv4AndIpv6).ok()?;
     let res = tokio::time::timeout(timeout, resolver.reverse_lookup(ip))
         .await
         .ok()?

@@ -15,6 +15,14 @@ Download a prebuilt binary from [GitHub Releases](https://github.com/activebook/
 cargo install --git https://github.com/activebook/iploc
 ```
 
+**Android (Termux):** Download `iploc-*-aarch64-linux-android.tar.gz` from [Releases](https://github.com/activebook/iploc/releases), extract it, and move `iploc` into `$PREFIX/bin`:
+
+```bash
+tar xzf iploc-*-aarch64-linux-android.tar.gz
+mv iploc-*-aarch64-linux-android/iploc $PREFIX/bin/
+iploc
+```
+
 ## Quick Examples
 
 ```bash

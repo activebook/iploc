@@ -46,6 +46,10 @@ jobs:
             target: x86_64-pc-windows-msvc
             archive: zip
             bin: iploc.exe
+          - os: ubuntu-latest
+            target: aarch64-linux-android
+            archive: tar.gz
+            bin: iploc
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -56,7 +60,23 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
+      - name: Install cargo-ndk (Android)
+        if: matrix.target == 'aarch64-linux-android'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Build Android release binary
+        if: matrix.target == 'aarch64-linux-android'
+        shell: bash
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME}}"
+          export ANDROID_NDK_ROOT="${ANDROID_NDK_HOME}"
+          export ANDROID_NDK="${ANDROID_NDK_HOME}"
+          cargo ndk -t arm64-v8a -P 24 build --release --locked
+
       - name: Build release binary
+        if: matrix.target != 'aarch64-linux-android'
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package Unix archive
@@ -67,7 +87,12 @@ jobs:
           PKG="iploc-${TAG}-${{ matrix.target }}"
           mkdir -p "dist/${PKG}"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${PKG}/"
-          strip "dist/${PKG}/${{ matrix.bin }}" || true
+          if [[ "${{ matrix.target }}" == "aarch64-linux-android" ]]; then
+            NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME}}"
+            "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" "dist/${PKG}/${{ matrix.bin }}" || true
+          else
+            strip "dist/${PKG}/${{ matrix.bin }}" || true
+          fi
           cp README.md LICENSE* "dist/${PKG}/" 2>/dev/null || cp README.md "dist/${PKG}/"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
           rm -rf "dist/${PKG}"

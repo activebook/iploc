@@ -7,7 +7,8 @@ use std::time::Duration;
 use chrono::Utc;
 use futures::future::join_all;
 use hickory_resolver::TokioResolver;
-use hickory_resolver::config::LookupIpStrategy;
+use hickory_resolver::config::{CLOUDFLARE, LookupIpStrategy, ResolverConfig};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use tokio::sync::Semaphore;
 
 use crate::classify::classify_ip;
@@ -349,18 +350,12 @@ where
         .iter()
         .any(|t| matches!(t, TargetInput::Host(_)));
     let resolver = if needs_dns {
-        let mut builder = TokioResolver::builder_tokio()
-            .map_err(|e| IplocError::Runtime(format!("Failed to initialize DNS resolver: {e}")))?;
-        builder.options_mut().ip_strategy = match family {
+        let strategy = match family {
             IpFamilyFilter::V4Only => LookupIpStrategy::Ipv4Only,
             IpFamilyFilter::V6Only => LookupIpStrategy::Ipv6Only,
             IpFamilyFilter::Both => LookupIpStrategy::Ipv4AndIpv6,
         };
-        Some(
-            builder.build().map_err(|e| {
-                IplocError::Runtime(format!("Failed to initialize DNS resolver: {e}"))
-            })?,
-        )
+        Some(build_dns_resolver(strategy)?)
     } else {
         None
     };
@@ -482,4 +477,17 @@ fn matches_family(ip: IpAddr, family: IpFamilyFilter) -> bool {
 
 fn ip_version(ip: IpAddr) -> u8 {
     if ip.is_ipv4() { 4 } else { 6 }
+}
+
+pub(crate) fn build_dns_resolver(strategy: LookupIpStrategy) -> Result<TokioResolver, IplocError> {
+    let mut builder = TokioResolver::builder_tokio().unwrap_or_else(|_| {
+        TokioResolver::builder_with_config(
+            ResolverConfig::udp_and_tcp(&CLOUDFLARE),
+            TokioRuntimeProvider::default(),
+        )
+    });
+    builder.options_mut().ip_strategy = strategy;
+    builder
+        .build()
+        .map_err(|e| IplocError::Runtime(format!("Failed to initialize DNS resolver: {e}")))
 }

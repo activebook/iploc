@@ -1049,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "iploc"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "assert_cmd",
  "chrono",
@@ -1066,6 +1066,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "unicode-width",
+ "webpki-root-certs",
  "wiremock",
 ]
 
