@@ -10,11 +10,13 @@ const PROVIDER_PRIORITY: &[&str] = &[
     "geojs",
     "ipguide",
     "ipgeolocation",
+    "ipapiis",
     "ip2location",
     "iplocate",
     "ipwhois",
     "ipquery",
     "dbip",
+    "ip9",
 ];
 
 fn provider_rank(id: &str) -> usize {

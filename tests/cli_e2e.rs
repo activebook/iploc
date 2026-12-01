@@ -15,6 +15,8 @@ fn list_providers_prints_all_and_exits_zero() {
         .stdout(predicate::str::contains("ipguide"))
         .stdout(predicate::str::contains("iplocate"))
         .stdout(predicate::str::contains("ipgeolocation"))
+        .stdout(predicate::str::contains("ipapiis"))
+        .stdout(predicate::str::contains("ip9"))
         .stdout(predicate::str::contains("ipinfo"))
         .stdout(predicate::str::contains("ip2location"));
 }

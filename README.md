@@ -1,59 +1,69 @@
 # `iploc`
 
-A fast, cross-platform native Rust CLI for discovering your real public exit IPv4/IPv6 addresses, comparing multiple GeoIP providers, and verifying physical hosting location via RDAP, RFC 8805 geofeeds, and BGP routing signals.
+Check your real public exit IP(s) and see where they are *actually* located — by comparing multiple GeoIP services side by side instead of trusting just one.
 
 ## Why `iploc`?
 
-1. **Local commands (`ipconfig`, `ifconfig`, `ip addr`) don't show your exit IP** when behind NAT, CGNAT, VPNs, or proxies.
-2. **Single-provider GeoIP lookups often disagree.** IPv4 leasing and stale parent RFC 8805 geofeeds frequently cause half of GeoIP APIs to report an IP block's registration office (e.g., Utah, US) while the server physically sits elsewhere (e.g., Tokyo, JP).
-
-`iploc` queries 8 balanced GeoIP pipelines concurrently by default (4 routing/MaxMind + 4 probe/WHOIS/independent DB, plus `ipgeolocation.io` automatically when `IPGEOLOCATION_KEY` is set), surfaces conflicts clearly, and verifies ground-truth signals with `--deep` (including Anycast detection across global BGP PoPs).
+- **Local tools miss your real exit IP.** `ifconfig`, `ipconfig`, and `ip addr` only show local interfaces — not what websites see behind NAT, VPNs, or proxies.
+- **GeoIP databases often disagree.** When IP addresses are leased or relocated, one provider may show the company's US office while another shows a server in Tokyo. `iploc` checks **8 providers at once**, highlights disagreements, and can verify the real location with `--deep` network checks.
 
 ## Install
 
+Download a prebuilt binary from [GitHub Releases](https://github.com/activebook/iploc/releases), or build from source with Cargo:
+
 ```bash
-cargo install --path .
+cargo install --git https://github.com/activebook/iploc
 ```
 
-## Usage
+## Quick Examples
 
 ```bash
-# Check your current public exit IPv4 & IPv6 locations
+# Check your current public IPv4 & IPv6 exit locations
 iploc
 
-# Compare providers for a specific IP or hostname
+# Look up a specific IP address or domain
 iploc 108.165.201.139
 iploc jp1.com
 
-# Deep verification (RDAP ownership, RFC 8805 geofeed, RIPEstat BGP & communities, rDNS, TCP RTT)
+# Verify why providers disagree (ownership, geofeeds, BGP routes, latency)
 iploc --deep 108.165.201.139
 
-# Compact one-line summary, IP-only, or JSON piping
-iploc --short
+# Quick one-line output, IP address only, or JSON
+iploc -s
 iploc --ip-only -4
-iploc --json 108.165.201.139 | jq .
+iploc --json 1.1.1.1 | jq .
 
-# All providers, explicit proxy, or bypass system proxy
-iploc --providers all 1.1.1.1
+# Query all 13 supported providers, or pick specific ones
+iploc --providers all 58.30.0.0
+iploc -p ipapiis,ip9 58.30.0.0
+
+# Test through a proxy, or bypass your system proxy
 iploc --proxy socks5://127.0.0.1:1080
-iploc --no-proxy -4
+iploc --no-proxy
 ```
 
-## Optional Environment Variables
+## Useful Flags
 
-- `IPGEOLOCATION_KEY` — optional API key that automatically enables `ipgeolocation.io` v3 in default runs
-- `IPINFO_TOKEN` — optional Bearer token for higher `ipinfo.io` rate limits
-- `IP2LOCATION_KEY` — optional API key for higher `api.ip2location.io` limits
-- `NO_COLOR` — disable ANSI colors (or pass `--no-color`)
+| Flag | What it does |
+| :--- | :--- |
+| `-4`, `-6` | Check IPv4 only or IPv6 only |
+| `-d`, `--deep` | Cross-check ownership records, geofeeds, BGP routing, rDNS, and ping latency |
+| `-s`, `--short` | Compact one-line summary per IP |
+| `-j`, `--json` | Machine-readable JSON output |
+| `--ip-only` | Print only your public exit IP(s) |
+| `-p`, `--providers` | Choose providers (comma-separated) or `all` (`--list-providers` to see all 13) |
+| `--proxy` / `--no-proxy` | Route lookups via an HTTP/SOCKS5 proxy, or ignore environment proxies |
+| `-v`, `--verbose` | Show extra details, coordinates, and any failed provider messages |
 
-## Build & Test
+## Optional API Keys
 
-```bash
-cargo build --release
-cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test
-cargo test -- --ignored   # optional live network smoke test
-```
+`iploc` works out of the box with **no API keys required**. If you have free keys for higher limits or extra security signals, set them as environment variables:
 
-See [DESIGN.md](./DESIGN.md) and [TECH.md](./TECH.md) for full architecture and specification details.
+- `IPAPIIS_KEY` — automatically adds `ipapi.is` (with VPN/hosting/anycast detection) to default runs
+- `IPGEOLOCATION_KEY` — automatically adds `ipgeolocation.io` to default runs
+- `IPINFO_TOKEN` — higher rate limits for `ipinfo.io`
+- `IP2LOCATION_KEY` — higher rate limits for `ip2location.io`
+
+## License
+
+MIT — see [LICENSE](./LICENSE).

@@ -9,7 +9,7 @@ use crate::countries::country_name_from_alpha2;
 use crate::model::{
     PipelineKind, ProviderResult, RiskFlags, clean_opt_str, normalize_country_code, parse_asn,
 };
-use crate::providers::{GeoProvider, fetch_json_timed};
+use crate::providers::{GeoProvider, deserialize_opt_f64_lenient, fetch_json_timed};
 
 // --- dbip ---
 
@@ -500,6 +500,138 @@ impl GeoProvider for IpLocateProvider {
                 isp: None,
                 reverse_dns: None,
                 flags,
+                error: if ok {
+                    None
+                } else {
+                    Some("no location returned".to_string())
+                },
+            }
+        })
+    }
+}
+
+// --- ip9 ---
+
+#[derive(Debug, Clone)]
+pub struct Ip9Provider {
+    pub base_url: String,
+}
+
+impl Default for Ip9Provider {
+    fn default() -> Self {
+        Self {
+            base_url: "https://ip9.com.cn".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct Ip9Response {
+    ret: Option<u16>,
+    msg: Option<String>,
+    data: Option<Ip9Data>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Ip9Data {
+    country_code: Option<String>,
+    country: Option<String>,
+    prov: Option<String>,
+    city: Option<String>,
+    post_code: Option<String>,
+    isp: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_f64_lenient")]
+    lat: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_opt_f64_lenient")]
+    lng: Option<f64>,
+    ip_asn: Option<String>,
+    ip_type: Option<String>,
+}
+
+impl GeoProvider for Ip9Provider {
+    fn id(&self) -> &'static str {
+        "ip9"
+    }
+
+    fn pipeline(&self) -> PipelineKind {
+        PipelineKind::ProbeHybrid
+    }
+
+    fn description(&self) -> &'static str {
+        "ip9.com.cn (CN domestic probe/DB; Chinese city/ISP labels; extra)"
+    }
+
+    fn is_default(&self) -> bool {
+        false
+    }
+
+    fn lookup<'a>(
+        &'a self,
+        client: &'a Client,
+        ip: IpAddr,
+    ) -> Pin<Box<dyn Future<Output = ProviderResult> + Send + 'a>> {
+        Box::pin(async move {
+            let base = self.base_url.trim_end_matches('/');
+            let url = format!("{base}/get?ip={ip}");
+            let (resp, latency_ms) = match fetch_json_timed::<Ip9Response>(client, &url, None).await
+            {
+                Ok(v) => v,
+                Err((msg, ms)) => return ProviderResult::err(self.id(), self.pipeline(), ms, msg),
+            };
+
+            if resp.ret != Some(200) {
+                let err = clean_opt_str(resp.msg).unwrap_or_else(|| "API error".to_string());
+                return ProviderResult::err(self.id(), self.pipeline(), latency_ms, err);
+            }
+
+            let Some(data) = resp.data else {
+                return ProviderResult::err(
+                    self.id(),
+                    self.pipeline(),
+                    latency_ms,
+                    "no data returned",
+                );
+            };
+
+            let country_code = normalize_country_code(data.country_code);
+            let country = country_code
+                .as_deref()
+                .and_then(country_name_from_alpha2)
+                .map(str::to_string)
+                .or_else(|| clean_opt_str(data.country));
+
+            let asn = data.ip_asn.as_deref().and_then(parse_asn);
+            let hosting = data
+                .ip_type
+                .as_deref()
+                .map(|t| t.trim())
+                .filter(|t| !t.is_empty())
+                .map(|t| t.eq_ignore_ascii_case("IDC"));
+
+            let isp = clean_opt_str(data.isp);
+            let ok = country_code.is_some();
+
+            ProviderResult {
+                id: self.id().to_string(),
+                pipeline: self.pipeline(),
+                ok,
+                latency_ms,
+                country_code,
+                country,
+                region: clean_opt_str(data.prov),
+                city: clean_opt_str(data.city),
+                postal: clean_opt_str(data.post_code),
+                latitude: data.lat,
+                longitude: data.lng,
+                timezone: None,
+                asn,
+                org: isp.clone(),
+                isp,
+                reverse_dns: None,
+                flags: RiskFlags {
+                    hosting,
+                    ..RiskFlags::default()
+                },
                 error: if ok {
                     None
                 } else {

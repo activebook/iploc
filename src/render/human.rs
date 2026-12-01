@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 
 use owo_colors::OwoColorize;
+use unicode_width::UnicodeWidthStr;
 
 use crate::model::{
     ConsensusStatus, DeepInfo, GeofeedScope, IplocReport, ProviderResult, TargetReport,
@@ -421,31 +422,31 @@ fn render_provider_table(out: &mut String, res: &TargetReport, verbose: bool, us
 
     let w_id = rows
         .iter()
-        .map(|r| r.id.chars().count())
+        .map(|r| UnicodeWidthStr::width(r.id.as_str()))
         .max()
         .unwrap_or(8)
         .max(8);
     let w_pipe = rows
         .iter()
-        .map(|r| r.pipeline.chars().count())
+        .map(|r| UnicodeWidthStr::width(r.pipeline.as_str()))
         .max()
         .unwrap_or(8)
         .max(8);
     let w_cc = rows
         .iter()
-        .map(|r| r.country.chars().count())
+        .map(|r| UnicodeWidthStr::width(r.country.as_str()))
         .max()
         .unwrap_or(7)
         .max(7);
     let w_city = rows
         .iter()
-        .map(|r| r.city_region.chars().count())
+        .map(|r| UnicodeWidthStr::width(r.city_region.as_str()))
         .max()
         .unwrap_or(13)
         .max(13);
     let w_extra = if verbose {
         rows.iter()
-            .map(|r| r.extra.chars().count())
+            .map(|r| UnicodeWidthStr::width(r.extra.as_str()))
             .max()
             .unwrap_or(9)
             .max(9)
@@ -454,7 +455,7 @@ fn render_provider_table(out: &mut String, res: &TargetReport, verbose: bool, us
     };
     let w_lat = rows
         .iter()
-        .map(|r| r.latency.chars().count())
+        .map(|r| UnicodeWidthStr::width(r.latency.as_str()))
         .max()
         .unwrap_or(7)
         .max(7);
@@ -558,11 +559,11 @@ fn render_provider_table(out: &mut String, res: &TargetReport, verbose: bool, us
 }
 
 fn pad_right(s: &str, width: usize) -> String {
-    let char_len = s.chars().count();
-    if char_len >= width {
+    let display_w = UnicodeWidthStr::width(s);
+    if display_w >= width {
         s.to_string()
     } else {
-        format!("{s}{}", " ".repeat(width - char_len))
+        format!("{s}{}", " ".repeat(width - display_w))
     }
 }
 
@@ -810,4 +811,23 @@ fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
         lines.push(current);
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pad_right_accounts_for_wide_cjk_characters() {
+        // "东京, 东京都" has 5 CJK chars (width 10) + ", " (width 2) = 12 display columns.
+        let padded = pad_right("东京, 东京都", 16);
+        assert_eq!(UnicodeWidthStr::width(padded.as_str()), 16);
+        assert!(padded.ends_with("    "));
+        assert!(!padded.ends_with("     "));
+
+        // "北京" has 2 CJK chars = 4 display columns.
+        let padded_bj = pad_right("北京", 10);
+        assert_eq!(UnicodeWidthStr::width(padded_bj.as_str()), 10);
+        assert_eq!(padded_bj, "北京      ");
+    }
 }

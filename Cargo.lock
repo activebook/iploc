@@ -1049,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "iploc"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "assert_cmd",
  "chrono",
@@ -1065,6 +1065,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "unicode-width",
  "wiremock",
 ]
 

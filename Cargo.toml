@@ -1,6 +1,6 @@
 [package]
 name = "iploc"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.88"
 description = "Cross-platform CLI for discovering real exit IPv4/IPv6 addresses, comparing GeoIP providers, and verifying physical location via RDAP, geofeeds, and BGP."
@@ -20,6 +20,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time", "net", "io-std"] }
+unicode-width = "0.2"
 
 [dev-dependencies]
 assert_cmd = "2.2"

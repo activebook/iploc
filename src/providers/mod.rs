@@ -15,6 +15,7 @@ pub mod extra;
 pub mod geojs;
 pub mod ip2location;
 pub mod ip_api;
+pub mod ipapiis;
 pub mod ipgeolocation;
 pub mod ipinfo;
 pub mod ipsb;
@@ -49,8 +50,10 @@ pub fn all_providers() -> Vec<Box<dyn GeoProvider>> {
         Box::new(ip2location::Ip2LocationProvider::default()),
         Box::new(extra::IpLocateProvider::default()),
         Box::new(ipgeolocation::IpGeolocationProvider::default()),
+        Box::new(ipapiis::IpApiIsProvider::default()),
         Box::new(extra::DbIpProvider::default()),
         Box::new(extra::IpQueryProvider::default()),
+        Box::new(extra::Ip9Provider::default()),
     ]
 }
 
@@ -209,22 +212,25 @@ mod tests {
     fn resolves_default_and_custom_provider_lists() {
         let defs = resolve_provider_selection(None).unwrap();
         let default_ids: Vec<&str> = defs.iter().map(|p| p.id()).collect();
-        // 8 keyless defaults (plus ipgeolocation if IPGEOLOCATION_KEY is set in env)
+        // 8 keyless defaults (plus ipgeolocation / ipapiis if their keys are set in env)
         assert!(default_ids.len() >= 8);
         assert!(default_ids.contains(&"ipguide"));
         assert!(default_ids.contains(&"iplocate"));
 
         let all = resolve_provider_selection(Some("all")).unwrap();
-        assert_eq!(all.len(), 11);
+        assert_eq!(all.len(), 13);
 
         let custom = resolve_provider_selection(Some("ipinfo, ip-api, ipinfo")).unwrap();
         assert_eq!(custom.len(), 2);
         assert_eq!(custom[0].id(), "ipinfo");
         assert_eq!(custom[1].id(), "ip-api");
 
-        let keyed = resolve_provider_selection(Some("ipgeolocation")).unwrap();
-        assert_eq!(keyed.len(), 1);
-        assert_eq!(keyed[0].id(), "ipgeolocation");
+        let keyed_and_extra =
+            resolve_provider_selection(Some("ipgeolocation,ipapiis,ip9")).unwrap();
+        assert_eq!(keyed_and_extra.len(), 3);
+        assert_eq!(keyed_and_extra[0].id(), "ipgeolocation");
+        assert_eq!(keyed_and_extra[1].id(), "ipapiis");
+        assert_eq!(keyed_and_extra[2].id(), "ip9");
 
         assert!(resolve_provider_selection(Some("nonexistent")).is_err());
         assert!(resolve_provider_selection(Some("")).is_err());

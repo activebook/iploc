@@ -69,7 +69,8 @@ iploc/
 │   │   ├── ipwhois.rs             # ipwho.is
 │   │   ├── ip2location.rs         # api.ip2location.io (supports IP2LOCATION_KEY)
 │   │   ├── ipgeolocation.rs       # api.ipgeolocation.io v3 (auto-enabled by IPGEOLOCATION_KEY)
-│   │   └── extra.rs               # ipguide, iplocate, dbip, ipquery
+│   │   ├── ipapiis.rs             # api.ipapi.is (auto-enabled by IPAPIIS_KEY; explicit keyless)
+│   │   └── extra.rs               # ipguide, iplocate, dbip, ipquery, ip9
 │   ├── deep/
 │   │   ├── mod.rs                 # Deep verification orchestrator + verdict synthesizer
 │   │   ├── rdap.rs                # rdap.org lookup, parent traversal (rel="up"), org/dates
@@ -205,8 +206,10 @@ Each provider struct stores `base_url: String` (defaulting to the production URL
 | ID | Tier | Pipeline | Endpoint | Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | `ipgeolocation` | Auto-keyed | `IndependentDb` | `https://api.ipgeolocation.io/v3/ipgeo?apiKey=$IPGEOLOCATION_KEY&ip={ip}` | Auto-joins default runs when `IPGEOLOCATION_KEY` is set; dormant when unset. |
+| `ipapiis` | Auto-keyed | `IndependentDb` | `https://api.ipapi.is/?q={ip}` (+ `&key=$IPAPIIS_KEY` if set) | Auto-joins default runs when `IPAPIIS_KEY` is set (full VPN/hosting/anycast data); explicit `-p ipapiis` / `all` also works keyless (30/day cap). |
 | `dbip` | Extra | `WhoisGeofeed` | `https://api.db-ip.com/v2/free/{ip}` | `countryCode`, `countryName`, `stateProv`, `city`. |
 | `ipquery` | Extra | `WhoisGeofeed` | `https://api.ipquery.io/{ip}` | Nested `isp.{asn, org, isp}`, `location.*`, `risk.{is_vpn, is_proxy, is_datacenter, is_mobile}`. |
+| `ip9` | Extra | `ProbeHybrid` | `https://ip9.com.cn/get?ip={ip}` | CN domestic probe/DB (`ret == 200`); returns Chinese city/prov/ISP labels. |
 
 **HTTP User-Agent**: Always send a clean User-Agent (`iploc/<version>`) and `Accept: application/json`. Never retry 429s in a tight loop; fail fast and record `"rate limited (HTTP 429)"`.
 

@@ -7,10 +7,13 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use iploc::cli::IpFamilyFilter;
 use iploc::discovery::{DiscoveryEndpoint, DiscoveryFormat, discover_with_endpoints};
 use iploc::providers::GeoProvider;
-use iploc::providers::extra::{DbIpProvider, IpGuideProvider, IpLocateProvider, IpQueryProvider};
+use iploc::providers::extra::{
+    DbIpProvider, Ip9Provider, IpGuideProvider, IpLocateProvider, IpQueryProvider,
+};
 use iploc::providers::geojs::GeoJsProvider;
 use iploc::providers::ip_api::IpApiProvider;
 use iploc::providers::ip2location::Ip2LocationProvider;
+use iploc::providers::ipapiis::IpApiIsProvider;
 use iploc::providers::ipgeolocation::IpGeolocationProvider;
 use iploc::providers::ipinfo::IpInfoProvider;
 use iploc::providers::ipsb::IpSbProvider;
@@ -433,4 +436,244 @@ async fn ipgeolocation_v3_parses_schema_respects_key_and_never_leaks_secret() {
     assert!(!err_res.ok);
     assert_eq!(err_res.error.as_deref(), Some("HTTP 401"));
     assert!(!err_res.error.unwrap().contains("bad_secret_key"));
+}
+
+#[tokio::test]
+async fn ipapiis_handles_keyless_keyed_bogon_and_never_leaks_secret() {
+    let keyless_server = MockServer::start().await;
+    let keyed_server = MockServer::start().await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+
+    let ip: IpAddr = "108.165.201.139".parse().unwrap();
+    let bogon_ip: IpAddr = "127.0.0.1".parse().unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .and(query_param("q", "108.165.201.139"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ip": "108.165.201.139",
+            "hostname": "jp1.com",
+            "is_bogon": false,
+            "company": "InterLIR LLC",
+            "asn": "AS206264 Amarutu Technology Ltd",
+            "city": "Orem",
+            "region": "Utah",
+            "country": "United States",
+            "lat": 40.2969,
+            "lon": -111.69465,
+            "timezone": "America/Denver",
+            "docs": "https://ipapi.is/free-tier.html?ref=api"
+        })))
+        .mount(&keyless_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .and(query_param("q", "108.165.201.139"))
+        .and(query_param("key", "good_ipapiis_key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ip": "108.165.201.139",
+            "hostname": "jp1.com",
+            "is_bogon": false,
+            "is_mobile": false,
+            "is_datacenter": true,
+            "is_proxy": false,
+            "is_vpn": "NordVPN",
+            "vpn": {"service": "NordVPN"},
+            "company": {"name": "InterLIR LLC", "type": "business"},
+            "asn": {"asn": 206264, "org": "Amarutu Technology Ltd", "type": "hosting"},
+            "location": {
+                "country": "United States",
+                "country_code": "US",
+                "state": "Utah",
+                "city": "Orem",
+                "zip": "84057",
+                "latitude": 40.2969,
+                "longitude": -111.69465,
+                "timezone": "America/Denver"
+            }
+        })))
+        .mount(&keyed_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .and(query_param("q", "127.0.0.1"))
+        .and(query_param("key", "good_ipapiis_key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ip": "127.0.0.1",
+            "hostname": null,
+            "is_bogon": true
+        })))
+        .mount(&keyed_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .and(query_param("key", "bad_ipapiis_key"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+            "error": "Invalid API Key",
+            "error_code": "ERR_FORBIDDEN_INVALID_API_KEY"
+        })))
+        .mount(&keyed_server)
+        .await;
+
+    let keyless = IpApiIsProvider {
+        base_url: keyless_server.uri(),
+        api_key: None,
+    };
+    assert!(!keyless.is_default());
+    assert!(keyless.is_keyed());
+    assert!(!keyless.is_auto_enabled());
+
+    let r_keyless = keyless.lookup(&client, ip).await;
+    assert!(r_keyless.ok);
+    assert_eq!(r_keyless.country_code.as_deref(), Some("US"));
+    assert_eq!(r_keyless.country.as_deref(), Some("United States"));
+    assert_eq!(r_keyless.city.as_deref(), Some("Orem"));
+    assert_eq!(r_keyless.asn, Some(206264));
+    assert_eq!(r_keyless.org.as_deref(), Some("Amarutu Technology Ltd"));
+    assert_eq!(r_keyless.reverse_dns.as_deref(), Some("jp1.com"));
+
+    let keyed = IpApiIsProvider {
+        base_url: keyed_server.uri(),
+        api_key: Some("good_ipapiis_key".to_string()),
+    };
+    assert!(!keyed.is_default());
+    assert!(keyed.is_auto_enabled());
+
+    let r_keyed = keyed.lookup(&client, ip).await;
+    assert!(r_keyed.ok);
+    assert_eq!(r_keyed.country_code.as_deref(), Some("US"));
+    assert_eq!(r_keyed.postal.as_deref(), Some("84057"));
+    assert_eq!(r_keyed.flags.hosting, Some(true));
+    assert_eq!(r_keyed.flags.vpn, Some(true));
+    assert_eq!(r_keyed.flags.proxy, Some(false));
+    assert_eq!(r_keyed.flags.mobile, Some(false));
+
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .and(query_param("q", "136.226.50.55"))
+        .and(query_param("key", "good_ipapiis_key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ip": "136.226.50.55",
+            "is_bogon": false,
+            "is_datacenter": false,
+            "asn": {"asn": 22616, "org": "Zscaler", "type": "hosting"},
+            "location": {"country": "United States", "country_code": "US", "city": "San Jose"}
+        })))
+        .mount(&keyed_server)
+        .await;
+
+    let r_bogon = keyed.lookup(&client, bogon_ip).await;
+    assert!(!r_bogon.ok);
+    assert_eq!(r_bogon.error.as_deref(), Some("bogon/non-public IP"));
+
+    let r_swg = keyed
+        .lookup(&client, "136.226.50.55".parse().unwrap())
+        .await;
+    assert!(r_swg.ok);
+    assert_eq!(r_swg.flags.hosting, Some(false));
+
+    let bad_key = IpApiIsProvider {
+        base_url: keyed_server.uri(),
+        api_key: Some("bad_ipapiis_key".to_string()),
+    };
+    let err_res = bad_key.lookup(&client, ip).await;
+    assert!(!err_res.ok);
+    assert_eq!(err_res.error.as_deref(), Some("HTTP 403"));
+    assert!(!err_res.error.unwrap().contains("bad_ipapiis_key"));
+}
+
+#[tokio::test]
+async fn ip9_parses_cn_v4_v6_empty_coords_and_errors() {
+    let server = MockServer::start().await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/get"))
+        .and(query_param("ip", "58.30.0.0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ret": 200,
+            "data": {
+                "ip": "58.30.0.0",
+                "country": "中国",
+                "country_code": "cn",
+                "prov": "北京",
+                "city": "北京",
+                "post_code": "100000",
+                "isp": "国研科技/歌华有线",
+                "lng": "116.41",
+                "lat": "39.93"
+            },
+            "qt": 0.001
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/get"))
+        .and(query_param("ip", "2606:4700:4700::1111"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ret": 200,
+            "data": {
+                "ip": "2606:4700:4700::1111",
+                "country": "美国",
+                "country_code": "us",
+                "prov": "",
+                "city": "",
+                "post_code": "",
+                "isp": "Cloudflare",
+                "lng": "",
+                "lat": ""
+            },
+            "qt": 0.001
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/get"))
+        .and(query_param("ip", "8.8.8.8"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ret": 400,
+            "msg": "invalid parameter"
+        })))
+        .mount(&server)
+        .await;
+
+    let provider = Ip9Provider {
+        base_url: server.uri(),
+    };
+    assert!(!provider.is_default());
+    assert!(!provider.is_keyed());
+    assert!(!provider.is_auto_enabled());
+
+    let r_cn = provider.lookup(&client, "58.30.0.0".parse().unwrap()).await;
+    assert!(r_cn.ok);
+    assert_eq!(r_cn.country_code.as_deref(), Some("CN"));
+    assert_eq!(r_cn.country.as_deref(), Some("China"));
+    assert_eq!(r_cn.city.as_deref(), Some("北京"));
+    assert_eq!(r_cn.isp.as_deref(), Some("国研科技/歌华有线"));
+    assert!((r_cn.latitude.unwrap() - 39.93).abs() < 1e-4);
+    assert!((r_cn.longitude.unwrap() - 116.41).abs() < 1e-4);
+
+    let r_v6 = provider
+        .lookup(&client, "2606:4700:4700::1111".parse().unwrap())
+        .await;
+    assert!(r_v6.ok);
+    assert_eq!(r_v6.country_code.as_deref(), Some("US"));
+    assert_eq!(r_v6.country.as_deref(), Some("United States"));
+    assert_eq!(r_v6.latitude, None);
+    assert_eq!(r_v6.longitude, None);
+
+    let r_err = provider.lookup(&client, "8.8.8.8".parse().unwrap()).await;
+    assert!(!r_err.ok);
+    assert_eq!(r_err.error.as_deref(), Some("invalid parameter"));
 }
