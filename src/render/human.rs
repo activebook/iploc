@@ -3,8 +3,9 @@ use std::fmt::Write as _;
 use owo_colors::OwoColorize;
 use unicode_width::UnicodeWidthStr;
 
+use crate::geo::{AUTO_VERIFY_KM, haversine_km, is_placeholder_centroid};
 use crate::model::{
-    ConsensusStatus, DeepInfo, GeofeedScope, IplocReport, ProviderResult, TargetReport,
+    ConsensusStatus, DeepInfo, IplocReport, ProviderResult, TargetReport, TcpProbeKind,
     VerdictConfidence,
 };
 
@@ -167,10 +168,14 @@ fn render_target(out: &mut String, res: &TargetReport, verbose: bool, use_color:
         );
     }
 
-    // Conflict callout banner
+    // Conflict / RegionalConflict callout banner
     if res.consensus.status == ConsensusStatus::Conflict {
         out.push('\n');
-        let title = "  ! Location conflict detected:";
+        let title = if res.consensus.cross_border_metro {
+            "  ! Cross-border metro conflict detected:"
+        } else {
+            "  ! Location conflict detected:"
+        };
         if use_color {
             let _ = writeln!(out, "{}", title.yellow().bold());
         } else {
@@ -191,8 +196,51 @@ fn render_target(out: &mut String, res: &TargetReport, verbose: bool, use_color:
         }
         if res.deep.is_none() {
             let tip = format!(
-                "    Tip: Run `iploc --deep {}` to verify via BGP, RDAP, and geofeeds.",
-                res.ip
+                "    Tip: Run `iploc {}` (without --no-verify) or `iploc --deep {}` to adjudicate via active latency & BGP.",
+                res.ip, res.ip
+            );
+            if use_color {
+                let _ = writeln!(out, "{}", tip.cyan());
+            } else {
+                let _ = writeln!(out, "{tip}");
+            }
+        }
+    } else if res.consensus.status == ConsensusStatus::RegionalConflict {
+        out.push('\n');
+        let cc_name = res
+            .consensus
+            .country
+            .as_deref()
+            .or(res.consensus.country_code.as_deref())
+            .unwrap_or("country");
+        let title = format!(
+            "  ! Regional location split within {cc_name} ({:.0} km spread):",
+            res.consensus.max_distance_km
+        );
+        if use_color {
+            let _ = writeln!(out, "{}", title.yellow().bold());
+        } else {
+            let _ = writeln!(out, "{title}");
+        }
+        let total_clustered: usize = res.consensus.clusters.iter().map(|c| c.count).sum();
+        for cl in res.consensus.clusters.iter().take(4) {
+            let place = match (&cl.city, &cl.region) {
+                (Some(c), Some(r)) if !c.eq_ignore_ascii_case(r) => format!("{c}, {r}"),
+                (Some(c), _) => c.clone(),
+                (None, Some(r)) => r.clone(),
+                (None, None) => cl.country.clone(),
+            };
+            let provs = cl.providers.join(", ");
+            let line = format!(
+                "    • {}/{} report {place} ({provs})",
+                cl.count, total_clustered
+            );
+            let _ = writeln!(out, "{line}");
+        }
+        if res.deep.is_none() {
+            let tip = format!(
+                "    Tip: Run `iploc {}` (without --no-verify) or `iploc --deep {}` to adjudicate via active latency & BGP.",
+                res.ip, res.ip
             );
             if use_color {
                 let _ = writeln!(out, "{}", tip.cyan());
@@ -206,10 +254,10 @@ fn render_target(out: &mut String, res: &TargetReport, verbose: bool, use_color:
     out.push('\n');
     render_provider_table(out, res, verbose, use_color);
 
-    // Deep verification section
+    // Verification / Deep Verification section
     if let Some(deep) = &res.deep {
         out.push('\n');
-        render_deep_section(out, deep, res.hostname.as_deref(), use_color);
+        render_deep_section(out, deep, res.hostname.as_deref(), verbose, use_color);
     }
 }
 
@@ -231,11 +279,14 @@ fn format_location_and_badge(res: &TargetReport, use_color: bool) -> (String, St
             }
         }
         ConsensusStatus::Majority => {
-            let top = c
-                .country_votes
-                .first()
-                .map(|v| v.count)
-                .unwrap_or(c.responded);
+            let top = if c.country_votes.len() == 1 {
+                c.clusters.first().map(|cl| cl.count).unwrap_or(c.responded)
+            } else {
+                c.country_votes
+                    .first()
+                    .map(|v| v.count)
+                    .unwrap_or(c.responded)
+            };
             let place = format_full_place(
                 c.city.as_deref(),
                 c.region.as_deref(),
@@ -263,6 +314,34 @@ fn format_location_and_badge(res: &TargetReport, use_color: bool) -> (String, St
                 (place, badge)
             }
         }
+        ConsensusStatus::RegionalConflict => {
+            let cn = c
+                .country
+                .as_deref()
+                .or(c.country_code.as_deref())
+                .unwrap_or("Unknown");
+            let cc = c.country_code.as_deref().unwrap_or("??");
+            let cities: Vec<String> = c
+                .clusters
+                .iter()
+                .filter_map(|cl| cl.city.clone().or_else(|| cl.region.clone()))
+                .take(3)
+                .collect();
+            let summary = if cities.is_empty() {
+                format!("{cn} ({cc}) — regional split")
+            } else {
+                format!("{cn} ({cc}) — {}", cities.join(" vs "))
+            };
+            let badge = "▲ REGION SPLIT".to_string();
+            if use_color {
+                (
+                    summary.yellow().bold().to_string(),
+                    badge.yellow().bold().to_string(),
+                )
+            } else {
+                (summary, badge)
+            }
+        }
         ConsensusStatus::Conflict => {
             let summary = c
                 .country_votes
@@ -270,7 +349,11 @@ fn format_location_and_badge(res: &TargetReport, use_color: bool) -> (String, St
                 .map(|v| format!("{} ({} · {})", v.country, v.country_code, v.count))
                 .collect::<Vec<_>>()
                 .join(" vs ");
-            let badge = "▲ SPLIT".to_string();
+            let badge = if c.cross_border_metro {
+                "▲ BORDER SPLIT".to_string()
+            } else {
+                "▲ SPLIT".to_string()
+            };
             if use_color {
                 (
                     format!("CONFLICT: {summary}").yellow().bold().to_string(),
@@ -324,8 +407,29 @@ fn format_full_place(
 fn format_details_line(res: &TargetReport) -> Option<String> {
     let c = &res.consensus;
     if c.status == ConsensusStatus::Conflict {
+        if c.cross_border_metro {
+            return Some(format!(
+                "Cross-border metro ({:.0} km apart — below physical ping resolution)",
+                c.max_distance_km
+            ));
+        }
+        if c.max_distance_km > 0.0 {
+            return Some(format!(
+                "Providers disagree across GeoIP pipelines ({:.0} km spread)",
+                c.max_distance_km
+            ));
+        }
         return Some("Providers disagree across GeoIP pipelines".to_string());
     }
+    if c.status == ConsensusStatus::RegionalConflict {
+        return Some(format!(
+            "Providers agree on {} ({}) but disagree by {:.0} km across regions",
+            c.country.as_deref().unwrap_or("country"),
+            c.country_code.as_deref().unwrap_or("??"),
+            c.max_distance_km
+        ));
+    }
+
     let mut parts = Vec::new();
     if let Some(tz) = &c.timezone {
         parts.push(tz.clone());
@@ -341,13 +445,29 @@ fn format_details_line(res: &TargetReport) -> Option<String> {
 }
 
 fn render_provider_table(out: &mut String, res: &TargetReport, verbose: bool, use_color: bool) {
-    let expected_cc = res
-        .deep
-        .as_ref()
-        .and_then(|d| d.verdict.country_code.as_deref())
-        .or(res.consensus.country_code.as_deref());
-    let unresolved_conflict =
-        res.consensus.status == ConsensusStatus::Conflict && expected_cc.is_none();
+    let verdict_anycast = res.deep.as_ref().is_some_and(|d| d.verdict.is_anycast);
+    let expected_cc = if verdict_anycast {
+        None
+    } else {
+        res.deep
+            .as_ref()
+            .and_then(|d| d.verdict.country_code.as_deref())
+            .or(res.consensus.country_code.as_deref())
+    };
+    let verdict_coords = if verdict_anycast {
+        None
+    } else {
+        res.deep
+            .as_ref()
+            .and_then(|d| Some((d.verdict.latitude?, d.verdict.longitude?)))
+    };
+
+    let unresolved_conflict = !verdict_anycast
+        && matches!(
+            res.consensus.status,
+            ConsensusStatus::Conflict | ConsensusStatus::RegionalConflict
+        )
+        && expected_cc.is_none();
 
     let any_ok = res.providers.iter().any(|p| p.ok);
     let visible: Vec<&ProviderResult> = res
@@ -367,6 +487,7 @@ fn render_provider_table(out: &mut String, res: &TargetReport, verbose: bool, us
         country: String,
         country_mismatch: bool,
         city_region: String,
+        city_mismatch: bool,
         extra: String,
         latency: String,
         ok: bool,
@@ -382,6 +503,7 @@ fn render_provider_table(out: &mut String, res: &TargetReport, verbose: bool, us
                     country: "—".to_string(),
                     country_mismatch: false,
                     city_region: p.error.clone().unwrap_or_else(|| "failed".to_string()),
+                    city_mismatch: false,
                     extra: "—".to_string(),
                     latency: format!("{} ms", p.latency_ms),
                     ok: false,
@@ -395,12 +517,35 @@ fn render_provider_table(out: &mut String, res: &TargetReport, verbose: bool, us
             } else {
                 cc.to_string()
             };
-            let city_region = match (p.city.as_deref(), p.region.as_deref()) {
+
+            let city_mismatch = !mismatch
+                && expected_cc.is_some_and(|exp| cc.eq_ignore_ascii_case(exp))
+                && verdict_coords.is_some_and(|(vlat, vlon)| {
+                    if let (Some(plat), Some(plon)) = (p.latitude, p.longitude) {
+                        !is_placeholder_centroid(
+                            cc,
+                            p.city.as_deref(),
+                            p.region.as_deref(),
+                            plat,
+                            plon,
+                        ) && haversine_km(plat, plon, vlat, vlon) >= AUTO_VERIFY_KM
+                    } else {
+                        false
+                    }
+                });
+
+            let base_city_region = match (p.city.as_deref(), p.region.as_deref()) {
                 (Some(c), Some(r)) if !c.eq_ignore_ascii_case(r) => format!("{c}, {r}"),
                 (Some(c), _) => c.to_string(),
                 (None, Some(r)) => r.to_string(),
                 (None, None) => "—".to_string(),
             };
+            let city_region = if city_mismatch {
+                format!("{base_city_region} ⚠")
+            } else {
+                base_city_region
+            };
+
             let extra = match (p.asn, p.latitude, p.longitude) {
                 (Some(asn), Some(lat), Some(lon)) => format!("AS{asn} ({lat:.2},{lon:.2})"),
                 (Some(asn), _, _) => format!("AS{asn}"),
@@ -413,6 +558,7 @@ fn render_provider_table(out: &mut String, res: &TargetReport, verbose: bool, us
                 country: country_disp,
                 country_mismatch: mismatch,
                 city_region,
+                city_mismatch,
                 extra,
                 latency: format!("{} ms", p.latency_ms),
                 ok: true,
@@ -502,13 +648,18 @@ fn render_provider_table(out: &mut String, res: &TargetReport, verbose: bool, us
         let cc_styled = if use_color {
             if r.country_mismatch {
                 cc_col.yellow().bold().to_string()
-            } else if unresolved_conflict {
-                cc_col.yellow().to_string()
+            } else if unresolved_conflict || verdict_anycast {
+                cc_col.cyan().to_string()
             } else {
                 cc_col.green().to_string()
             }
         } else {
             cc_col
+        };
+        let city_styled = if use_color && r.city_mismatch {
+            city_col.yellow().bold().to_string()
+        } else {
+            city_col
         };
         let pipe_styled = if use_color {
             pipe_col.dimmed().to_string()
@@ -530,12 +681,12 @@ fn render_provider_table(out: &mut String, res: &TargetReport, verbose: bool, us
             };
             let _ = writeln!(
                 out,
-                "  {id_col}  {pipe_styled}  {cc_styled}  {city_col}  {extra_styled}  {lat_styled}"
+                "  {id_col}  {pipe_styled}  {cc_styled}  {city_styled}  {extra_styled}  {lat_styled}"
             );
         } else {
             let _ = writeln!(
                 out,
-                "  {id_col}  {pipe_styled}  {cc_styled}  {city_col}  {lat_styled}"
+                "  {id_col}  {pipe_styled}  {cc_styled}  {city_styled}  {lat_styled}"
             );
         }
     }
@@ -571,106 +722,107 @@ fn render_deep_section(
     out: &mut String,
     deep: &DeepInfo,
     fallback_rdns: Option<&str>,
+    verbose: bool,
     use_color: bool,
 ) {
-    let rule = "── Deep Verification ─────────────────────────────────────────────────────";
+    let rule = if deep.auto_triggered {
+        "── Verification (Auto) ───────────────────────────────────────────────────"
+    } else {
+        "── Deep Verification ─────────────────────────────────────────────────────"
+    };
     if use_color {
         let _ = writeln!(out, "{}", rule.bold().cyan());
     } else {
         let _ = writeln!(out, "{rule}");
     }
 
-    // RDAP
-    out.push('\n');
-    write_subhead(out, "RDAP Ownership", use_color);
-    if let Some(err) = &deep.rdap.error {
-        write_kv(out, "Status", err, use_color);
-    } else {
-        if let Some(alloc) = &deep.rdap.allocation {
-            let mut parts = Vec::new();
-            if let Some(c) = &alloc.cidr {
-                parts.push(c.clone());
+    // Active Latency (Globalping / Check-Host.cc)
+    if let Some(act) = &deep.active_probe {
+        out.push('\n');
+        let source_label = match act.source.as_str() {
+            "check-host.cc" => "Check-Host.cc",
+            "globalping+check-host.cc" => "Globalping + Check-Host.cc",
+            _ => "Globalping",
+        };
+        let proto_suffix = act
+            .protocol_used
+            .map(|p| format!(" · {}", p.label()))
+            .unwrap_or_default();
+        write_subhead(
+            out,
+            &format!("Active Latency ({source_label}{proto_suffix})"),
+            use_color,
+        );
+        if act.probes.is_empty() {
+            if let Some(err) = &act.error {
+                write_kv(out, "Status", err, use_color);
             }
-            if let Some(org) = &alloc.registrant {
-                let reg = match &alloc.registrant_country {
-                    Some(cc) => format!("{org} ({cc})"),
-                    None => org.clone(),
+        } else {
+            let shown = if verbose {
+                act.probes.iter().collect::<Vec<_>>()
+            } else {
+                select_display_probes(&act.probes)
+            };
+            for p in &shown {
+                let loc = match (&p.city, &p.state) {
+                    (Some(c), Some(st)) if p.country_code == "US" => format!("{c}, {st}"),
+                    (Some(c), _) => format!("{c}, {}", p.country_code),
+                    (None, _) => p.country_code.clone(),
                 };
-                parts.push(reg);
-            } else if let Some(name) = &alloc.name {
-                parts.push(name.clone());
-            }
-            if let Some(dt) = &alloc.last_changed {
-                parts.push(format!("Updated {}", dt.split('T').next().unwrap_or(dt)));
-            }
-            write_kv(out, "Allocation", &parts.join(" · "), use_color);
-        }
-        if let Some(parent) = &deep.rdap.parent {
-            let mut parts = Vec::new();
-            if let Some(c) = &parent.cidr {
-                parts.push(c.clone());
-            }
-            if let Some(org) = &parent.registrant {
-                let reg = match &parent.registrant_country {
-                    Some(cc) => format!("{org} ({cc})"),
-                    None => org.clone(),
+                let asn = p
+                    .asn
+                    .map(|a| format!("AS{a}"))
+                    .unwrap_or_else(|| "—".to_string());
+                let rtt_disp = match (p.min_rtt_ms, p.max_physical_km) {
+                    (Some(rtt), Some(km)) => format!("{rtt:>6.2} ms   <= {km:.0} km"),
+                    _ => format!("{:>3.0}% loss  —", p.packet_loss_pct),
                 };
-                parts.push(reg);
-            } else if let Some(name) = &parent.name {
-                parts.push(name.clone());
+                let loc_col = pad_right(&loc, 20);
+                let asn_col = pad_right(&asn, 9);
+                let _ = writeln!(out, "    {loc_col}  {asn_col}  {rtt_disp}");
             }
-            write_kv(out, "Parent", &parts.join(" · "), use_color);
+            let hidden = act.probes.len().saturating_sub(shown.len());
+            if hidden > 0 {
+                let note = format!(
+                    "    ... and {hidden} more worldwide node(s) (run with -v for full list)"
+                );
+                if use_color {
+                    let _ = writeln!(out, "{}", note.dimmed());
+                } else {
+                    let _ = writeln!(out, "{note}");
+                }
+            }
+            if let Some(err) = &act.error {
+                write_kv(out, "Status", err, use_color);
+            }
         }
     }
 
-    // Geofeed
-    out.push('\n');
-    write_subhead(out, "RFC 8805 Geofeed", use_color);
-    match &deep.geofeed {
-        None => {
-            write_kv(
-                out,
-                "Status",
-                "none published in RDAP allocation or parent",
-                use_color,
-            );
+    // RIPE IPmap (only shown when informative)
+    if let Some(im) = &deep.ipmap
+        && (im.anycast == Some(true) || im.min_rtt_ms.is_some() || im.country_code.is_some())
+    {
+        out.push('\n');
+        write_subhead(out, "RIPE IPmap", use_color);
+        if im.anycast == Some(true) {
+            let clusters_note = im
+                .num_clusters
+                .map(|n| format!("Yes ({n} disjoint latency clusters)"))
+                .unwrap_or_else(|| "Yes".to_string());
+            write_kv(out, "Anycast", &clusters_note, use_color);
         }
-        Some(gf) => {
-            let scope_label = match gf.scope {
-                GeofeedScope::Direct => "Direct",
-                GeofeedScope::Inherited => "Inherited",
+        if let Some(cc) = &im.country_code {
+            let place = match (&im.city, &im.country) {
+                (Some(c), Some(cn)) => format!("{c}, {cn} ({cc})"),
+                (None, Some(cn)) => format!("{cn} ({cc})"),
+                _ => cc.clone(),
             };
-            if gf.scope == GeofeedScope::Inherited {
-                write_kv(out, "Direct", "none published on allocation", use_color);
-            }
-            write_kv(out, scope_label, &gf.url, use_color);
-            if let Some(err) = &gf.error {
-                write_kv(out, "Entry", &format!("unavailable ({err})"), use_color);
-            } else if let Some(prefix) = &gf.matched_prefix {
-                let fields = [
-                    gf.country_code.as_deref().unwrap_or(""),
-                    gf.region.as_deref().unwrap_or(""),
-                    gf.city.as_deref().unwrap_or(""),
-                    gf.postal.as_deref().unwrap_or(""),
-                ]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(", ");
-                let suffix = if deep.verdict.geofeed_mismatch {
-                    "  ⚠ Mismatches BGP"
-                } else {
-                    ""
-                };
-                let val = format!("{prefix} -> {fields}{suffix}");
-                if use_color && deep.verdict.geofeed_mismatch {
-                    let _ = writeln!(out, "    {:<12} {}", "Entry".dimmed(), val.yellow());
-                } else {
-                    write_kv(out, "Entry", &val, use_color);
-                }
-            } else {
-                write_kv(out, "Entry", "no matching CIDR row in geofeed", use_color);
-            }
+            let rtt_part = match (im.min_rtt_ms, im.max_distance_km) {
+                (Some(r), Some(km)) => format!(" · {r:.2} ms (<= {km:.0} km)"),
+                (Some(r), None) => format!(" · {r:.2} ms"),
+                _ => String::new(),
+            };
+            write_kv(out, "Best Match", &format!("{place}{rtt_part}"), use_color);
         }
     }
 
@@ -733,13 +885,21 @@ fn render_deep_section(
     out.push('\n');
     write_subhead(out, "Network Signals", use_color);
     let rdns_disp = match (&deep.network.rdns, fallback_rdns) {
-        (Some(ptr), _) => ptr.clone(),
+        (Some(ptr), _) => match &deep.network.ptr_geo_hint {
+            Some(hint) => format!("{ptr}  [{hint}]"),
+            None => ptr.clone(),
+        },
         (None, Some(fb)) => format!("{fb} (from GeoIP; local PTR unavailable)"),
         (None, None) => "none".to_string(),
     };
     write_kv(out, "rDNS (PTR)", &rdns_disp, use_color);
-    let rtt_str = match (deep.network.tcp_rtt_ms, deep.network.tcp_probe_port) {
-        (Some(ms), Some(port)) => format!("{ms} ms (TCP:{port})"),
+    let rtt_str = match (
+        deep.network.tcp_rtt_ms,
+        deep.network.tcp_probe_port,
+        deep.network.tcp_probe_kind,
+    ) {
+        (Some(ms), Some(port), Some(TcpProbeKind::Reset)) => format!("{ms} ms (TCP:{port} RST)"),
+        (Some(ms), Some(port), _) => format!("{ms} ms (TCP:{port})"),
         _ => deep
             .network
             .tcp_probe_note
@@ -751,26 +911,42 @@ fn render_deep_section(
     // Verdict
     out.push('\n');
     write_subhead(out, "Verdict", use_color);
-    let icon = match deep.verdict.confidence {
-        VerdictConfidence::High => "✓",
-        VerdictConfidence::Medium => "◐",
-        VerdictConfidence::Inconclusive => "?",
+    let icon = if deep.verdict.is_anycast {
+        "◈"
+    } else {
+        match deep.verdict.confidence {
+            VerdictConfidence::High => "✓",
+            VerdictConfidence::Medium => "◐",
+            VerdictConfidence::Inconclusive => "?",
+        }
     };
     let headline = format!("    {icon} {}", deep.verdict.summary);
     if use_color {
-        match deep.verdict.confidence {
-            VerdictConfidence::High => {
-                let _ = writeln!(out, "{}", headline.green().bold());
-            }
-            VerdictConfidence::Medium => {
-                let _ = writeln!(out, "{}", headline.cyan().bold());
-            }
-            VerdictConfidence::Inconclusive => {
-                let _ = writeln!(out, "{}", headline.yellow().bold());
+        if deep.verdict.is_anycast {
+            let _ = writeln!(out, "{}", headline.cyan().bold());
+        } else {
+            match deep.verdict.confidence {
+                VerdictConfidence::High => {
+                    let _ = writeln!(out, "{}", headline.green().bold());
+                }
+                VerdictConfidence::Medium => {
+                    let _ = writeln!(out, "{}", headline.cyan().bold());
+                }
+                VerdictConfidence::Inconclusive => {
+                    let _ = writeln!(out, "{}", headline.yellow().bold());
+                }
             }
         }
     } else {
         let _ = writeln!(out, "{headline}");
+    }
+    if let Some(warn) = &deep.verdict.warning {
+        let wline = format!("      ⚠ {warn}");
+        if use_color {
+            let _ = writeln!(out, "{}", wline.yellow().bold());
+        } else {
+            let _ = writeln!(out, "{wline}");
+        }
     }
     for line in wrap_text(&deep.verdict.explanation, 72) {
         let _ = writeln!(out, "      {line}");
@@ -811,6 +987,71 @@ fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
         lines.push(current);
     }
     lines
+}
+
+fn select_display_probes(
+    probes: &[crate::model::VantageMeasurement],
+) -> Vec<&crate::model::VantageMeasurement> {
+    const CAP: usize = 8;
+    if probes.len() <= CAP {
+        return probes.iter().collect();
+    }
+
+    let mut chosen_idx: Vec<usize> = Vec::with_capacity(CAP);
+    let mut seen_loc: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
+
+    // 1. Top 4 fastest distinct (country_code, city) probes overall.
+    for (idx, p) in probes.iter().enumerate() {
+        let key = (p.country_code.as_str(), p.city.as_deref().unwrap_or(""));
+        if p.min_rtt_ms.is_some() && seen_loc.insert(key) {
+            chosen_idx.push(idx);
+            if chosen_idx.len() >= 4 {
+                break;
+            }
+        }
+    }
+
+    // 2. Ensure at least one fastest probe nearest each candidate cluster is shown.
+    let mut seen_clusters: std::collections::HashSet<usize> = chosen_idx
+        .iter()
+        .filter_map(|&i| probes[i].target_cluster_id)
+        .collect();
+    for (idx, p) in probes.iter().enumerate() {
+        if chosen_idx.len() >= CAP {
+            break;
+        }
+        if let Some(cid) = p.target_cluster_id
+            && seen_clusters.insert(cid)
+            && !chosen_idx.contains(&idx)
+        {
+            chosen_idx.push(idx);
+            seen_loc.insert((p.country_code.as_str(), p.city.as_deref().unwrap_or("")));
+        }
+    }
+
+    // 3. Fill remaining slots up to CAP with distinct locations, then any remaining nodes.
+    for (idx, p) in probes.iter().enumerate() {
+        if chosen_idx.len() >= CAP {
+            break;
+        }
+        if !chosen_idx.contains(&idx) {
+            let key = (p.country_code.as_str(), p.city.as_deref().unwrap_or(""));
+            if seen_loc.insert(key) {
+                chosen_idx.push(idx);
+            }
+        }
+    }
+    for idx in 0..probes.len() {
+        if chosen_idx.len() >= CAP {
+            break;
+        }
+        if !chosen_idx.contains(&idx) {
+            chosen_idx.push(idx);
+        }
+    }
+
+    chosen_idx.sort_unstable();
+    chosen_idx.into_iter().map(|i| &probes[i]).collect()
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 use owo_colors::OwoColorize;
 
-use crate::model::{ConsensusStatus, IplocReport, TargetReport, VerdictConfidence};
+use crate::model::{ConsensusStatus, DeepInfo, IplocReport, TargetReport, VerdictConfidence};
 
 pub fn render(report: &IplocReport, use_color: bool) -> String {
     let mut lines = Vec::new();
@@ -33,56 +33,59 @@ fn render_line(res: &TargetReport, use_color: bool) -> String {
         .map(|a| format!("AS{a}"))
         .unwrap_or_else(|| "—".to_string());
 
-    // If --deep resolved a conflict with high/medium confidence, show CC* and deep city.
-    if res.consensus.status == ConsensusStatus::Conflict
-        && let Some(deep) = &res.deep
-        && matches!(
-            deep.verdict.confidence,
-            VerdictConfidence::High | VerdictConfidence::Medium
-        )
-        && let Some(cc) = &deep.verdict.country_code
-    {
-        let cc_badge = format!("{cc}*");
-        let city = deep
-            .verdict
-            .city
-            .as_deref()
-            .or(deep.verdict.country.as_deref())
-            .unwrap_or("—");
-
-        let mut hints = Vec::new();
-        if let Some(sig) = deep.bgp.geo_signals.first() {
-            let loc = match (&sig.city, &sig.country_code) {
-                (Some(c), Some(sc)) => format!("{c},{sc}"),
-                (None, Some(sc)) => sc.clone(),
-                _ => sig.token.clone(),
+    if let Some(deep) = &res.deep {
+        if deep.verdict.is_anycast {
+            let hint = format!(" ({})", deep.verdict.method);
+            return if use_color {
+                format!(
+                    "{}  {}  {}  {}{}",
+                    ip_str.bold(),
+                    "ANYCAST".cyan().bold(),
+                    "Multi-PoP",
+                    asn_str.dimmed(),
+                    hint.dimmed()
+                )
+            } else {
+                format!("{ip_str}  ANYCAST  Multi-PoP  {asn_str}{hint}")
             };
-            hints.push(format!("bgp:{loc}"));
-        }
-        if let Some(gf) = &deep.geofeed
-            && let Some(gf_cc) = &gf.country_code
-        {
-            hints.push(format!("geofeed:{gf_cc}"));
         }
 
-        let suffix = if hints.is_empty() {
-            String::new()
-        } else {
-            format!("  ({})", hints.join("; "))
-        };
-
-        return if use_color {
-            format!(
-                "{}  {}  {}  {}{}",
-                ip_str.bold(),
-                cc_badge.green().bold(),
-                city,
-                asn_str.dimmed(),
-                suffix.dimmed()
+        if (matches!(
+            res.consensus.status,
+            ConsensusStatus::Conflict | ConsensusStatus::RegionalConflict
+        ) || (deep.verdict.method.ends_with("_global")
+            && deep.verdict.country_code != res.consensus.country_code))
+            && matches!(
+                deep.verdict.confidence,
+                VerdictConfidence::High | VerdictConfidence::Medium
             )
-        } else {
-            format!("{ip_str}  {cc_badge}  {city}  {asn_str}{suffix}")
-        };
+            && let Some(cc) = &deep.verdict.country_code
+        {
+            let cc_badge = format!("{cc}*");
+            let place = format_short_place(
+                deep.verdict.city.as_deref(),
+                deep.verdict.region.as_deref(),
+                deep.verdict.country.as_deref(),
+            );
+            let hints = collect_short_hints(deep);
+            let suffix = if hints.is_empty() {
+                String::new()
+            } else {
+                format!("  ({})", hints.join("; "))
+            };
+            return if use_color {
+                format!(
+                    "{}  {}  {}  {}{}",
+                    ip_str.bold(),
+                    cc_badge.green().bold(),
+                    place,
+                    asn_str.dimmed(),
+                    suffix.dimmed()
+                )
+            } else {
+                format!("{ip_str}  {cc_badge}  {place}  {asn_str}{suffix}")
+            };
+        }
     }
 
     match res.consensus.status {
@@ -103,6 +106,34 @@ fn render_line(res: &TargetReport, use_color: bool) -> String {
                 )
             } else {
                 format!("{ip_str}  {cc}  {place}  {asn_str}")
+            }
+        }
+        ConsensusStatus::RegionalConflict => {
+            let cc = res.consensus.country_code.as_deref().unwrap_or("??");
+            let badge = format!("{cc}(SPLIT)");
+            let cities = res
+                .consensus
+                .clusters
+                .iter()
+                .filter_map(|c| c.city.clone().or_else(|| c.region.clone()))
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" / ");
+            let place = if cities.is_empty() {
+                "—".to_string()
+            } else {
+                cities
+            };
+            if use_color {
+                format!(
+                    "{}  {}  {}  {}",
+                    ip_str.bold(),
+                    badge.yellow().bold(),
+                    place,
+                    asn_str.dimmed()
+                )
+            } else {
+                format!("{ip_str}  {badge}  {place}  {asn_str}")
             }
         }
         ConsensusStatus::Conflict => {
@@ -154,6 +185,49 @@ fn render_line(res: &TargetReport, use_color: bool) -> String {
         }
         ConsensusStatus::NonPublic => unreachable!(),
     }
+}
+
+fn collect_short_hints(deep: &DeepInfo) -> Vec<String> {
+    let mut hints = Vec::new();
+    if let Some(act) = &deep.active_probe
+        && let Some(fastest) =
+            act.probes
+                .iter()
+                .filter(|p| p.min_rtt_ms.is_some())
+                .min_by(|a, b| {
+                    a.min_rtt_ms
+                        .unwrap_or(f64::INFINITY)
+                        .total_cmp(&b.min_rtt_ms.unwrap_or(f64::INFINITY))
+                })
+        && let Some(rtt) = fastest.min_rtt_ms
+    {
+        let label = fastest
+            .city
+            .as_deref()
+            .map(|c| format!("{c},{}", fastest.country_code))
+            .unwrap_or_else(|| fastest.country_code.clone());
+        let proto = act.protocol_used.map(|p| p.slug()).unwrap_or("ping");
+        hints.push(format!("{proto}:{rtt:.1}ms {label}"));
+    }
+    if let Some(sig) = deep.bgp.geo_signals.first() {
+        let loc = match (&sig.city, &sig.country_code) {
+            (Some(c), Some(sc)) => format!("{c},{sc}"),
+            (None, Some(sc)) => sc.clone(),
+            _ => sig.token.clone(),
+        };
+        hints.push(format!("bgp:{loc}"));
+    }
+    if let Some(im) = &deep.ipmap
+        && let Some(cc) = &im.country_code
+        && im.min_rtt_ms.is_some()
+    {
+        let loc = match &im.city {
+            Some(c) => format!("{c},{cc}"),
+            None => cc.clone(),
+        };
+        hints.push(format!("ipmap:{loc}"));
+    }
+    hints
 }
 
 fn format_short_place(city: Option<&str>, region: Option<&str>, country: Option<&str>) -> String {

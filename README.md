@@ -5,7 +5,7 @@ Check your real public exit IP(s) and see where they are *actually* located — 
 ## Why `iploc`?
 
 - **Local tools miss your real exit IP.** `ifconfig`, `ipconfig`, and `ip addr` only show local interfaces — not what websites see behind NAT, VPNs, or proxies.
-- **GeoIP databases often disagree.** When IP addresses are leased or relocated, one provider may show the company's US office while another shows a server in Tokyo. `iploc` checks **8 providers at once**, highlights disagreements, and can verify the real location with `--deep` network checks.
+- **GeoIP databases often disagree.** When IP addresses are leased or relocated, one provider may show a US office while another shows Tokyo—or providers may split across US states or Chinese provinces. `iploc` checks **8 providers at once**, clusters locations by great-circle distance, and automatically adjudicates large splits (`>= 300 km`) via speed-of-light latency probing (Globalping ICMP/TCP with Check-Host.cc worldwide fallback, RIPE IPmap) and BGP routing.
 
 ## Install
 
@@ -29,12 +29,13 @@ iploc
 # Check your current public IPv4 & IPv6 exit locations
 iploc
 
-# Look up a specific IP address or domain
+# Look up an IP or domain (automatically adjudicates conflicts >= 300 km)
 iploc 108.165.201.139
 iploc jp1.com
 
-# Verify why providers disagree (ownership, geofeeds, BGP routes, latency)
-iploc --deep 108.165.201.139
+# Force full verification (Globalping, Check-Host.cc fallback, RIPE IPmap, BGP, local TCP RTT) or skip auto-verify
+iploc --deep 1.1.1.1
+iploc --no-verify 108.165.201.139
 
 # Quick one-line output, IP address only, or JSON
 iploc -s
@@ -55,7 +56,8 @@ iploc --no-proxy
 | Flag | What it does |
 | :--- | :--- |
 | `-4`, `-6` | Check IPv4 only or IPv6 only |
-| `-d`, `--deep` | Cross-check ownership records, geofeeds, BGP routing, rDNS, and ping latency |
+| `-d`, `--deep` | Force deep verification (Globalping latency probing, Check-Host.cc worldwide sweep fallback, RIPE IPmap, BGP routing, rDNS, local TCP RTT) |
+| `--no-verify` | Skip automatic active verification on conflicts (`>= 300 km`) |
 | `-s`, `--short` | Compact one-line summary per IP |
 | `-j`, `--json` | Machine-readable JSON output |
 | `--ip-only` | Print only your public exit IP(s) |
@@ -71,6 +73,12 @@ iploc --no-proxy
 - `IPGEOLOCATION_KEY` — automatically adds `ipgeolocation.io` to default runs
 - `IPINFO_TOKEN` — higher rate limits for `ipinfo.io`
 - `IP2LOCATION_KEY` — higher rate limits for `ip2location.io`
+
+## Documentation
+
+- [ALGO.md](./ALGO.md) — Detailed spatial clustering, active latency probing, and speed-of-light adjudication algorithm
+- [DESIGN.md](./DESIGN.md) — CLI interface, output modes, and UX specification
+- [TECH.md](./TECH.md) — Architecture, dependencies, and testing guide
 
 ## License
 
