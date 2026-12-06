@@ -301,6 +301,11 @@ async fn globalping_icmp_adjudicates_tokyo_vs_utah_and_renders_cleanly() {
     assert!(!human_out.contains('\x1b'));
     assert!(human_out.contains("Verification (Auto)"));
     assert!(human_out.contains("Active Latency (Globalping · ICMP)"));
+    assert!(human_out.contains("PROBE"));
+    assert!(human_out.contains("ASN"));
+    assert!(human_out.contains("RTT"));
+    assert!(human_out.contains("MAX RADIUS"));
+    assert!(human_out.contains("Routing & Passive Signals"));
     assert!(human_out.contains("Tokyo, Japan (JP)"));
     assert!(!human_out.contains("RDAP Ownership"));
     assert!(!human_out.contains("RFC 8805"));
@@ -1522,4 +1527,166 @@ async fn live_checkhost_smoke_adjudicates_108_165_201_139() {
     assert!(act.probes.iter().all(|p| p.country_code != "T1"));
     let fastest = act.probes.first().unwrap();
     assert_eq!(fastest.country_code, "JP");
+}
+
+#[test]
+fn human_verification_ux_hides_raw_bgp_tags_tables_latency_and_dims_explanation() {
+    let ip: IpAddr = "108.165.201.139".parse().unwrap();
+    let providers = vec![
+        sample_provider(
+            "ip-api",
+            PipelineKind::MaxmindHybrid,
+            "JP",
+            "Japan",
+            "Tokyo",
+            "Tokyo",
+            (35.68, 139.75),
+        ),
+        sample_provider(
+            "ipinfo",
+            PipelineKind::ProbeHybrid,
+            "US",
+            "United States",
+            "Orem",
+            "Utah",
+            (40.29, -111.67),
+        ),
+    ];
+    let consensus = compute_consensus(&providers);
+    let active = ActiveProbeSummary {
+        source: "globalping".into(),
+        protocol_used: Some(ProbeProtocol::Icmp),
+        protocols_tried: vec![ProbeProtocol::Icmp],
+        probes: vec![
+            VantageMeasurement {
+                city: Some("Tokyo".into()),
+                state: None,
+                country_code: "JP".into(),
+                latitude: 35.69,
+                longitude: 139.69,
+                asn: Some(153371),
+                network: None,
+                target_cluster_id: Some(0),
+                min_rtt_ms: Some(0.94),
+                avg_rtt_ms: Some(1.10),
+                packet_loss_pct: 0.0,
+                max_physical_km: Some(96.0),
+            },
+            VantageMeasurement {
+                city: Some("Ogden".into()),
+                state: Some("UT".into()),
+                country_code: "US".into(),
+                latitude: 41.22,
+                longitude: -111.97,
+                asn: Some(18450),
+                network: None,
+                target_cluster_id: Some(1),
+                min_rtt_ms: Some(108.09),
+                avg_rtt_ms: Some(109.0),
+                packet_loss_pct: 0.0,
+                max_physical_km: Some(11036.0),
+            },
+        ],
+        anycast_detected: false,
+        third_location_warning: None,
+        error: None,
+    };
+    let bgp = BgpInfo {
+        prefix: Some("108.165.201.0/24".into()),
+        origin_asns: vec![206264],
+        origin_holder: Some("Amarutu Technology Ltd".into()),
+        asn_churn_12m: Some(5),
+        historical_asns_12m: vec![206264, 1, 2, 3, 4],
+        geo_signals: vec![
+            BgpCommunitySignal {
+                token: "2914:1408".into(),
+                carrier: "NTT AS2914".into(),
+                country_code: Some("JP".into()),
+                country: Some("Japan".into()),
+                city: Some("Tokyo".into()),
+                description: "Tokyo, JP (MSA origin)".into(),
+            },
+            BgpCommunitySignal {
+                token: "174:21201".into(),
+                carrier: "Cogent AS174".into(),
+                country_code: None,
+                country: None,
+                city: None,
+                description: "Asia Pacific customer/internal route".into(),
+            },
+        ],
+        error: None,
+    };
+    let ipmap = IpmapInfo {
+        country_code: Some("JP".into()),
+        country: Some("Japan".into()),
+        city: Some("Tokyo".into()),
+        latitude: Some(35.69),
+        longitude: Some(139.69),
+        min_rtt_ms: Some(8.98),
+        max_distance_km: Some(867.0),
+        probe_lat: None,
+        probe_lon: None,
+        anycast: Some(false),
+        num_clusters: None,
+        error: None,
+    };
+    let net = NetworkProbeInfo {
+        rdns: Some("jp1.com".into()),
+        tcp_rtt_ms: Some(147),
+        tcp_probe_port: Some(80),
+        tcp_probe_kind: None,
+        open_tcp_ports: vec![80],
+        ptr_geo_hint: None,
+        tcp_probe_note: None,
+    };
+    let verdict = adjudicate(&consensus, Some(&active), Some(&ipmap), &bgp, &net);
+    let report = IplocReport {
+        schema_version: 1,
+        generated_at: "2026-12-05T12:00:00Z".to_string(),
+        proxy: None,
+        results: vec![TargetReport {
+            ip,
+            version: 4,
+            source: TargetSource::Target,
+            resolved_from: None,
+            hostname: Some("jp1.com".into()),
+            classification: "public".into(),
+            classification_note: None,
+            consensus,
+            providers,
+            deep: Some(iploc::model::DeepInfo {
+                auto_triggered: true,
+                bgp,
+                ipmap: Some(ipmap),
+                active_probe: Some(active),
+                network: net,
+                verdict,
+            }),
+        }],
+        notes: vec![],
+    };
+
+    let compact = human::render(&report, false, false);
+    let compact_flat = compact.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(!compact.contains('\x1b'));
+    assert!(compact.contains("PROBE"));
+    assert!(compact.contains("ASN"));
+    assert!(compact.contains("RTT"));
+    assert!(compact.contains("MAX RADIUS"));
+    assert!(compact.contains("Routing & Passive Signals"));
+    assert!(compact.contains("5 ASNs in 12m — active leasing"));
+    assert!(compact.contains("Tokyo, JP (via NTT)"));
+    assert!(compact_flat.contains("Corroborated by BGP ingress (Tokyo, JP)"));
+    assert!(!compact.contains("2914:1408"));
+    assert!(!compact.contains("174:21201"));
+    assert!(!compact.contains("Communities"));
+
+    let verbose = human::render(&report, true, false);
+    assert!(verbose.contains("Communities"));
+    assert!(verbose.contains("2914:1408"));
+    assert!(verbose.contains("Amarutu Technology Ltd"));
+
+    let colored = human::render(&report, false, true);
+    assert!(colored.contains("\x1b[2m      Tokyo, JP measured 0.94 ms"));
 }

@@ -91,7 +91,7 @@ The default layout is intentionally clean, airy, and scannable:
    - Aligned columns: `Provider`, `Pipeline`, `Country`, `City / Region`, `Latency` (plus `ASN / Coords` with `-v`).
    - Conflicting countries or cities `>= 300 km` from the adjudicated verdict are marked with `⚠`.
 5. **Verification Section** *(auto-triggered on conflicts `>= 300 km`, or forced with `--deep`)*:
-   - Shows `Active Latency (Globalping / Check-Host.cc · ICMP/TCP:443/TCP:80)`, `RIPE IPmap` (when cached/Anycast), `BGP Routing (RIPEstat)`, `Network Signals` (`rDNS` hint + local TCP open/RST RTT), and final `Verdict`.
+   - Shows titled `Active Latency` table (`PROBE`, `ASN`, `RTT`, `MAX RADIUS`), compact `Routing & Passive Signals` (prefix/churn summary, summarized BGP ingress + IPmap + local probe, with raw community tokens moved to `-v`), and a two-tier `Verdict` (bold colored headline + dimmed explanation).
 
 #### Example: Conflicting IP (`iploc 108.165.201.139`, auto-verified)
 
@@ -119,22 +119,20 @@ The default layout is intentionally clean, airy, and scannable:
 ── Verification (Auto) ───────────────────────────────────────────────────
 
   Active Latency (Globalping · ICMP)
-    Tokyo, JP             AS3258       1.48 ms   <= 151 km
-    Ogden, UT             AS18450    102.38 ms   <= 10453 km
+    PROBE             ASN             RTT  MAX RADIUS
+    Tokyo, JP         AS3258      1.48 ms  <= 151 km
+    Ogden, UT         AS18450   102.38 ms  <= 10453 km
 
-  BGP Routing (RIPEstat)
-    Prefix       108.165.201.0/24 · Origin AS206264 (Amarutu Technology Ltd)
-    Churn        4 origin ASNs in last 12 months (active IP leasing/reassignment)
-    Geo Signals  NTT AS2914 2914:1408 -> Tokyo, JP (MSA origin)
-
-  Network Signals
-    rDNS (PTR)   jp1.com
-    Local RTT    149 ms (TCP:443)
+  Routing & Passive Signals
+    BGP Prefix   108.165.201.0/24 · AS206264 (5 ASNs in 12m — active leasing)
+    BGP Ingress  Tokyo, JP (via NTT)
+    Local Probe  149 ms (TCP:443) · rDNS: jp1.com
 
   Verdict
     ✓ Likely physically hosted in Tokyo, Japan (JP)
       Tokyo, JP measured 1.48 ms vs 102.38 ms from Ogden, UT via
       Globalping ICMP. Ogden, UT measured 102.38 ms (speed-of-light limit ...).
+      Corroborated by BGP ingress (Tokyo, JP).
 ```
 
 ---

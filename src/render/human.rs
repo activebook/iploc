@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use owo_colors::OwoColorize;
@@ -5,7 +6,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::geo::{AUTO_VERIFY_KM, haversine_km, is_placeholder_centroid};
 use crate::model::{
-    ConsensusStatus, DeepInfo, IplocReport, ProviderResult, TargetReport, TcpProbeKind,
+    BgpInfo, ConsensusStatus, DeepInfo, IplocReport, ProviderResult, TargetReport, TcpProbeKind,
     VerdictConfidence,
 };
 
@@ -736,7 +737,11 @@ fn render_deep_section(
         let _ = writeln!(out, "{rule}");
     }
 
-    // Active Latency (Globalping / Check-Host.cc)
+    // 1. Active Latency table (Globalping / Check-Host.cc)
+    let active_replied = deep
+        .active_probe
+        .as_ref()
+        .is_some_and(|a| a.protocol_used.is_some());
     if let Some(act) = &deep.active_probe {
         out.push('\n');
         let source_label = match act.source.as_str() {
@@ -763,6 +768,15 @@ fn render_deep_section(
             } else {
                 select_display_probes(&act.probes)
             };
+
+            struct ProbeRow {
+                loc: String,
+                asn: String,
+                rtt: String,
+                radius: String,
+            }
+
+            let mut rows = Vec::with_capacity(shown.len());
             for p in &shown {
                 let loc = match (&p.city, &p.state) {
                     (Some(c), Some(st)) if p.country_code == "US" => format!("{c}, {st}"),
@@ -773,14 +787,63 @@ fn render_deep_section(
                     .asn
                     .map(|a| format!("AS{a}"))
                     .unwrap_or_else(|| "—".to_string());
-                let rtt_disp = match (p.min_rtt_ms, p.max_physical_km) {
-                    (Some(rtt), Some(km)) => format!("{rtt:>6.2} ms   <= {km:.0} km"),
-                    _ => format!("{:>3.0}% loss  —", p.packet_loss_pct),
+                let (rtt, radius) = match (p.min_rtt_ms, p.max_physical_km) {
+                    (Some(r), Some(km)) => (format!("{r:.2} ms"), format!("<= {km:.0} km")),
+                    _ => (format!("{:.0}% loss", p.packet_loss_pct), "—".to_string()),
                 };
-                let loc_col = pad_right(&loc, 20);
-                let asn_col = pad_right(&asn, 9);
-                let _ = writeln!(out, "    {loc_col}  {asn_col}  {rtt_disp}");
+                rows.push(ProbeRow {
+                    loc,
+                    asn,
+                    rtt,
+                    radius,
+                });
             }
+
+            let w_loc = rows
+                .iter()
+                .map(|r| UnicodeWidthStr::width(r.loc.as_str()))
+                .max()
+                .unwrap_or(5)
+                .max(16);
+            let w_asn = rows
+                .iter()
+                .map(|r| UnicodeWidthStr::width(r.asn.as_str()))
+                .max()
+                .unwrap_or(3)
+                .max(8);
+            let w_rtt = rows
+                .iter()
+                .map(|r| UnicodeWidthStr::width(r.rtt.as_str()))
+                .max()
+                .unwrap_or(3)
+                .max(9);
+
+            let hdr = format!(
+                "    {:<w_loc$}  {:<w_asn$}  {:>w_rtt$}  MAX RADIUS",
+                "PROBE", "ASN", "RTT"
+            );
+            if use_color {
+                let _ = writeln!(out, "{}", hdr.dimmed());
+            } else {
+                let _ = writeln!(out, "{hdr}");
+            }
+
+            for r in &rows {
+                let loc_col = pad_right(&r.loc, w_loc);
+                let asn_col = pad_right(&r.asn, w_asn);
+                let rtt_col = format!("{:>w_rtt$}", r.rtt);
+                if use_color {
+                    let _ = writeln!(
+                        out,
+                        "    {loc_col}  {}  {rtt_col}  {}",
+                        asn_col.dimmed(),
+                        r.radius.dimmed()
+                    );
+                } else {
+                    let _ = writeln!(out, "    {loc_col}  {asn_col}  {rtt_col}  {}", r.radius);
+                }
+            }
+
             let hidden = act.probes.len().saturating_sub(shown.len());
             if hidden > 0 {
                 let note = format!(
@@ -798,39 +861,13 @@ fn render_deep_section(
         }
     }
 
-    // RIPE IPmap (only shown when informative)
-    if let Some(im) = &deep.ipmap
-        && (im.anycast == Some(true) || im.min_rtt_ms.is_some() || im.country_code.is_some())
-    {
-        out.push('\n');
-        write_subhead(out, "RIPE IPmap", use_color);
-        if im.anycast == Some(true) {
-            let clusters_note = im
-                .num_clusters
-                .map(|n| format!("Yes ({n} disjoint latency clusters)"))
-                .unwrap_or_else(|| "Yes".to_string());
-            write_kv(out, "Anycast", &clusters_note, use_color);
-        }
-        if let Some(cc) = &im.country_code {
-            let place = match (&im.city, &im.country) {
-                (Some(c), Some(cn)) => format!("{c}, {cn} ({cc})"),
-                (None, Some(cn)) => format!("{cn} ({cc})"),
-                _ => cc.clone(),
-            };
-            let rtt_part = match (im.min_rtt_ms, im.max_distance_km) {
-                (Some(r), Some(km)) => format!(" · {r:.2} ms (<= {km:.0} km)"),
-                (Some(r), None) => format!(" · {r:.2} ms"),
-                _ => String::new(),
-            };
-            write_kv(out, "Best Match", &format!("{place}{rtt_part}"), use_color);
-        }
-    }
+    // 2. Compact Routing & Passive Signals
+    let mut passive_rows: Vec<(&'static str, String)> = Vec::new();
 
-    // BGP
-    out.push('\n');
-    write_subhead(out, "BGP Routing (RIPEstat)", use_color);
     if let Some(err) = &deep.bgp.error {
-        write_kv(out, "Status", err, use_color);
+        if verbose || !active_replied {
+            passive_rows.push(("BGP", err.clone()));
+        }
     } else {
         let prefix = deep.bgp.prefix.as_deref().unwrap_or("unknown");
         let asns = if deep.bgp.origin_asns.is_empty() {
@@ -843,72 +880,123 @@ fn render_deep_section(
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let holder = deep
-            .bgp
-            .origin_holder
-            .as_deref()
-            .map(|h| format!(" ({h})"))
-            .unwrap_or_default();
-        write_kv(
-            out,
-            "Prefix",
-            &format!("{prefix} · Origin {asns}{holder}"),
-            use_color,
-        );
+        let holder_part = if verbose {
+            deep.bgp
+                .origin_holder
+                .as_deref()
+                .map(|h| format!(" ({h})"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let churn_part = match deep.bgp.asn_churn_12m {
+            Some(c) if c >= 2 => format!(" ({c} ASNs in 12m — active leasing)"),
+            Some(c) if verbose => format!(" ({c} ASN in 12m — stable)"),
+            _ => String::new(),
+        };
+        passive_rows.push((
+            "BGP Prefix",
+            format!("{prefix} · {asns}{holder_part}{churn_part}"),
+        ));
 
-        if let Some(churn) = deep.bgp.asn_churn_12m {
-            let msg = if churn >= 2 {
-                format!("{churn} origin ASNs in last 12 months (active IP leasing/reassignment)")
-            } else {
-                format!("{churn} origin ASN in last 12 months (stable)")
-            };
-            write_kv(out, "Churn", &msg, use_color);
+        if let Some(ingress) = summarize_bgp_ingress(&deep.bgp) {
+            passive_rows.push(("BGP Ingress", ingress));
+        } else if verbose {
+            passive_rows.push((
+                "BGP Ingress",
+                "none decoded from BGP communities".to_string(),
+            ));
         }
 
-        if deep.bgp.geo_signals.is_empty() {
-            write_kv(
-                out,
-                "Geo Signals",
-                "none decoded from BGP communities",
-                use_color,
-            );
-        } else {
+        if verbose {
             for (i, sig) in deep.bgp.geo_signals.iter().enumerate() {
-                let label = if i == 0 { "Geo Signals" } else { "" };
-                let line = format!("{} {} -> {}", sig.carrier, sig.token, sig.description);
-                write_kv(out, label, &line, use_color);
+                let label = if i == 0 { "Communities" } else { "" };
+                passive_rows.push((
+                    label,
+                    format!("{} {} -> {}", sig.carrier, sig.token, sig.description),
+                ));
             }
         }
     }
 
-    // Network signals
-    out.push('\n');
-    write_subhead(out, "Network Signals", use_color);
-    let rdns_disp = match (&deep.network.rdns, fallback_rdns) {
-        (Some(ptr), _) => match &deep.network.ptr_geo_hint {
-            Some(hint) => format!("{ptr}  [{hint}]"),
-            None => ptr.clone(),
-        },
-        (None, Some(fb)) => format!("{fb} (from GeoIP; local PTR unavailable)"),
-        (None, None) => "none".to_string(),
-    };
-    write_kv(out, "rDNS (PTR)", &rdns_disp, use_color);
-    let rtt_str = match (
+    if let Some(im) = &deep.ipmap
+        && (im.anycast == Some(true) || im.min_rtt_ms.is_some() || im.country_code.is_some())
+    {
+        let best_place = im.country_code.as_ref().map(|cc| {
+            let place = match (&im.city, &im.country) {
+                (Some(c), Some(cn)) => format!("{c}, {cn} ({cc})"),
+                (None, Some(cn)) => format!("{cn} ({cc})"),
+                _ => cc.clone(),
+            };
+            let rtt_part = match (im.min_rtt_ms, im.max_distance_km) {
+                (Some(r), Some(km)) => format!(" · {r:.2} ms (<= {km:.0} km)"),
+                (Some(r), None) => format!(" · {r:.2} ms"),
+                _ => String::new(),
+            };
+            format!("{place}{rtt_part}")
+        });
+        let val = if im.anycast == Some(true) {
+            let base = im
+                .num_clusters
+                .map(|n| format!("Anycast ({n} disjoint latency clusters)"))
+                .unwrap_or_else(|| "Anycast".to_string());
+            if verbose && let Some(best) = best_place {
+                format!("{base} · best: {best}")
+            } else {
+                base
+            }
+        } else if let Some(best) = best_place {
+            best
+        } else {
+            "available".to_string()
+        };
+        passive_rows.push(("RIPE IPmap", val));
+    }
+
+    let mut local_parts = Vec::new();
+    match (
         deep.network.tcp_rtt_ms,
         deep.network.tcp_probe_port,
         deep.network.tcp_probe_kind,
     ) {
-        (Some(ms), Some(port), Some(TcpProbeKind::Reset)) => format!("{ms} ms (TCP:{port} RST)"),
-        (Some(ms), Some(port), _) => format!("{ms} ms (TCP:{port})"),
-        _ => deep
-            .network
-            .tcp_probe_note
-            .clone()
-            .unwrap_or_else(|| "unreachable".to_string()),
-    };
-    write_kv(out, "Local RTT", &rtt_str, use_color);
+        (Some(ms), Some(port), Some(TcpProbeKind::Reset)) => {
+            local_parts.push(format!("{ms} ms (TCP:{port} RST)"));
+        }
+        (Some(ms), Some(port), _) => {
+            local_parts.push(format!("{ms} ms (TCP:{port})"));
+        }
+        _ if verbose => {
+            local_parts.push(
+                deep.network
+                    .tcp_probe_note
+                    .clone()
+                    .unwrap_or_else(|| "unreachable".to_string()),
+            );
+        }
+        _ => {}
+    }
+    match (&deep.network.rdns, fallback_rdns) {
+        (Some(ptr), _) => match &deep.network.ptr_geo_hint {
+            Some(hint) => local_parts.push(format!("rDNS: {ptr} [{hint}]")),
+            None => local_parts.push(format!("rDNS: {ptr}")),
+        },
+        (None, Some(fb)) => local_parts.push(format!("rDNS: {fb}")),
+        (None, None) if verbose => local_parts.push("rDNS: none".to_string()),
+        (None, None) => {}
+    }
+    if !local_parts.is_empty() {
+        passive_rows.push(("Local Probe", local_parts.join(" · ")));
+    }
 
-    // Verdict
+    if !passive_rows.is_empty() {
+        out.push('\n');
+        write_subhead(out, "Routing & Passive Signals", use_color);
+        for (k, v) in &passive_rows {
+            write_kv(out, k, v, use_color);
+        }
+    }
+
+    // 3. Verdict (bold headline + second-tier dimmed explanation)
     out.push('\n');
     write_subhead(out, "Verdict", use_color);
     let icon = if deep.verdict.is_anycast {
@@ -949,8 +1037,88 @@ fn render_deep_section(
         }
     }
     for line in wrap_text(&deep.verdict.explanation, 72) {
-        let _ = writeln!(out, "      {line}");
+        let formatted = format!("      {line}");
+        if use_color {
+            let _ = writeln!(out, "{}", formatted.dimmed());
+        } else {
+            let _ = writeln!(out, "{formatted}");
+        }
     }
+}
+
+fn summarize_bgp_ingress(bgp: &BgpInfo) -> Option<String> {
+    struct Entry {
+        score: usize,
+        country: String,
+        cities: Vec<String>,
+    }
+
+    let mut by_cc: BTreeMap<String, Entry> = BTreeMap::new();
+    let mut carriers: Vec<String> = Vec::new();
+
+    for sig in &bgp.geo_signals {
+        let Some(cc) = &sig.country_code else {
+            continue;
+        };
+        let weight = if sig.city.is_some() {
+            3
+        } else if !sig.carrier.starts_with("ISO") {
+            2
+        } else {
+            1
+        };
+
+        if !sig.carrier.starts_with("ISO") {
+            let clean = match sig.carrier.as_str() {
+                "NTT AS2914" => "NTT",
+                "Cogent AS174" => "Cogent",
+                other => other,
+            };
+            if !carriers.iter().any(|c| c == clean) {
+                carriers.push(clean.to_string());
+            }
+        }
+
+        let entry = by_cc.entry(cc.clone()).or_insert_with(|| Entry {
+            score: 0,
+            country: sig.country.clone().unwrap_or_else(|| cc.clone()),
+            cities: Vec::new(),
+        });
+        entry.score += weight;
+        if let Some(ct) = &sig.city
+            && !entry.cities.iter().any(|x| x.eq_ignore_ascii_case(ct))
+        {
+            entry.cities.push(ct.clone());
+        }
+    }
+
+    if by_cc.is_empty() {
+        return None;
+    }
+
+    let mut ranked: Vec<(String, Entry)> = by_cc.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.score.cmp(&a.1.score).then_with(|| a.0.cmp(&b.0)));
+
+    if ranked.len() >= 3 {
+        let ccs: Vec<&str> = ranked.iter().map(|(cc, _)| cc.as_str()).collect();
+        return Some(format!("Multi-region ({})", ccs.join(", ")));
+    }
+
+    let places: Vec<String> = ranked
+        .iter()
+        .take(2)
+        .map(|(cc, e)| match e.cities.first() {
+            Some(c) => format!("{c}, {cc}"),
+            None => format!("{} ({cc})", e.country),
+        })
+        .collect();
+
+    let carrier_note = if carriers.is_empty() {
+        String::new()
+    } else {
+        format!(" (via {})", carriers.join(", "))
+    };
+    Some(format!("{}{carrier_note}", places.join(" / ")))
 }
 
 fn write_subhead(out: &mut String, title: &str, use_color: bool) {

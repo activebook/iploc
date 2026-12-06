@@ -91,18 +91,6 @@ pub fn adjudicate(
     let ranked_bgp = rank_bgp_countries(bgp);
     if ranked_bgp.len() >= 3 {
         let regions: Vec<String> = ranked_bgp.iter().map(|(cc, _, _, _)| cc.clone()).collect();
-        let sample_tokens: Vec<String> = bgp
-            .geo_signals
-            .iter()
-            .filter(|s| s.city.is_some())
-            .take(4)
-            .map(|s| s.token.clone())
-            .collect();
-        let token_note = if sample_tokens.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", sample_tokens.join(", "))
-        };
         return DeepVerdict {
             confidence: VerdictConfidence::Medium,
             is_anycast: true,
@@ -119,9 +107,9 @@ pub fn adjudicate(
                 ranked_bgp.len(),
                 regions.join(", ")
             ),
-            explanation: format!(
-                "BGP looking glass shows active carrier ingress in multiple regions simultaneously{token_note}."
-            ),
+            explanation:
+                "BGP looking glass shows active carrier ingress across multiple regions simultaneously."
+                    .to_string(),
         };
     }
 
@@ -135,7 +123,7 @@ pub fn adjudicate(
         if !valid_probes.is_empty()
             && !consensus.clusters.is_empty()
             && let Some(verdict) =
-                evaluate_active_probes(consensus, act, &valid_probes, ipmap, bgp, &ranked_bgp)
+                evaluate_active_probes(consensus, act, &valid_probes, ipmap, &ranked_bgp)
         {
             return verdict;
         }
@@ -311,7 +299,6 @@ fn evaluate_active_probes(
     act: &ActiveProbeSummary,
     valid_probes: &[&VantageMeasurement],
     ipmap: Option<&IpmapInfo>,
-    bgp: &BgpInfo,
     ranked_bgp: &[(String, usize, String, Option<String>)],
 ) -> Option<DeepVerdict> {
     let proto = act.protocol_used?;
@@ -407,7 +394,7 @@ fn evaluate_active_probes(
     if scored.iter().all(|s| s.refuted) {
         if act.source.contains("check-host.cc")
             && let Some(located) =
-                try_locate_third_location(valid_probes, proto, act, bgp, ranked_bgp, ipmap)
+                try_locate_third_location(valid_probes, proto, act, ranked_bgp, ipmap)
         {
             return Some(located);
         }
@@ -452,7 +439,7 @@ fn evaluate_active_probes(
     if third_loc_anomaly {
         if act.source.contains("check-host.cc")
             && let Some(located) =
-                try_locate_third_location(valid_probes, proto, act, bgp, ranked_bgp, ipmap)
+                try_locate_third_location(valid_probes, proto, act, ranked_bgp, ipmap)
         {
             return Some(located);
         }
@@ -568,17 +555,14 @@ fn evaluate_active_probes(
         exp_parts.push(witness.clone());
     }
 
-    if let Some((bgp_cc, _, _, _)) = ranked_bgp.first()
+    if let Some((bgp_cc, _, _, bgp_city)) = ranked_bgp.first()
         && bgp_cc.eq_ignore_ascii_case(&c.country_code)
-        && let Some(sig) = bgp
-            .geo_signals
-            .iter()
-            .find(|s| s.country_code.as_deref() == Some(bgp_cc.as_str()))
     {
-        exp_parts.push(format!(
-            "Corroborated by BGP community {} {}",
-            sig.carrier, sig.token
-        ));
+        let loc = match bgp_city {
+            Some(ct) => format!("{ct}, {}", c.country_code),
+            None => c.country_code.clone(),
+        };
+        exp_parts.push(format!("Corroborated by BGP ingress ({loc})"));
     }
 
     if let Some(im) = ipmap
@@ -608,6 +592,14 @@ fn evaluate_active_probes(
         summary: format!("Likely physically hosted in {place}"),
         explanation: format!("{}.", exp_parts.join(". ")),
     })
+}
+
+fn clean_carrier_name(carrier: &str) -> &str {
+    match carrier {
+        "NTT AS2914" => "NTT",
+        "Cogent AS174" => "Cogent",
+        other => other,
+    }
 }
 
 fn rank_bgp_countries(bgp: &BgpInfo) -> Vec<(String, usize, String, Option<String>)> {
@@ -717,13 +709,25 @@ fn try_bgp_verdict(
         Some(c) => format!("{c}, {bgp_country} ({bgp_cc})"),
         None => format!("{bgp_country} ({bgp_cc})"),
     };
+    let short_place = match &city {
+        Some(c) => format!("{c}, {bgp_cc}"),
+        None => bgp_country.clone(),
+    };
 
     let sig_desc = bgp
         .geo_signals
         .iter()
-        .find(|s| s.country_code.as_deref() == Some(bgp_cc.as_str()))
-        .map(|s| format!("{} {}", s.carrier, s.token))
-        .unwrap_or_else(|| "BGP routing communities".to_string());
+        .filter(|s| s.country_code.as_deref() == Some(bgp_cc.as_str()))
+        .max_by_key(|s| usize::from(s.city.is_some()))
+        .map(|s| {
+            let carrier = clean_carrier_name(&s.carrier);
+            if carrier.starts_with("ISO") {
+                short_place.clone()
+            } else {
+                format!("{carrier} ({short_place})")
+            }
+        })
+        .unwrap_or_else(|| "BGP routing".to_string());
 
     let mut explanation = format!("Confirmed by BGP transit ingress ({sig_desc}).");
     if let Some(act) = active
@@ -832,7 +836,6 @@ fn try_locate_third_location(
     valid_probes: &[&VantageMeasurement],
     proto: ProbeProtocol,
     act: &ActiveProbeSummary,
-    bgp: &BgpInfo,
     ranked_bgp: &[(String, usize, String, Option<String>)],
     ipmap: Option<&IpmapInfo>,
 ) -> Option<DeepVerdict> {
@@ -894,17 +897,14 @@ fn try_locate_third_location(
             format_probe_short(op)
         ));
     }
-    if let Some((bgp_cc, _, _, _)) = ranked_bgp.first()
+    if let Some((bgp_cc, _, _, bgp_city)) = ranked_bgp.first()
         && bgp_cc.eq_ignore_ascii_case(&fastest.country_code)
-        && let Some(sig) = bgp
-            .geo_signals
-            .iter()
-            .find(|s| s.country_code.as_deref() == Some(bgp_cc.as_str()))
     {
-        exp_parts.push(format!(
-            "Corroborated by BGP community {} {}",
-            sig.carrier, sig.token
-        ));
+        let loc = match bgp_city {
+            Some(ct) => format!("{ct}, {}", fastest.country_code),
+            None => fastest.country_code.clone(),
+        };
+        exp_parts.push(format!("Corroborated by BGP ingress ({loc})"));
     }
     if let Some(im) = ipmap
         && im
