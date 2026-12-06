@@ -29,9 +29,9 @@ pub enum TargetInput {
 #[command(
     name = "iploc",
     version,
-    about = "Discover real public exit IPs, compare GeoIP providers, and verify hosting location via RDAP, geofeeds, and BGP.",
+    about = "Discover real public exit IPs, compare GeoIP providers, and adjudicate physical location via active latency probing and BGP.",
     long_about = None,
-    after_help = "Examples:\n  iploc                      Check your public IPv4 & IPv6 exit locations\n  iploc 108.165.201.139      Compare GeoIP providers and flag conflicts\n  iploc --deep 108.165.201.139  Verify via RDAP, RFC 8805 geofeed, BGP & RTT\n  iploc -4 -s                Compact single-line IPv4 summary\n  iploc --json 1.1.1.1 | jq  Machine-readable JSON output"
+    after_help = "Examples:\n  iploc                         Check your public IPv4 & IPv6 exit locations\n  iploc 108.165.201.139         Compare GeoIP providers (auto-verifies conflicts >= 300 km)\n  iploc --deep 108.165.201.139  Force active latency probing, RIPE IPmap, BGP & local RTT\n  iploc --no-verify 108.165.201.139  Skip automatic active verification on conflicts\n  iploc -4 -s                   Compact single-line IPv4 summary\n  iploc --json 1.1.1.1 | jq     Machine-readable JSON output"
 )]
 pub struct Cli {
     /// IPv4/IPv6 addresses, hostnames, or '-' to read from stdin
@@ -46,9 +46,13 @@ pub struct Cli {
     #[arg(short = '6', long = "ipv6", conflicts_with = "ipv4")]
     pub ipv6: bool,
 
-    /// Enable deep verification (RDAP, RFC 8805 geofeed, RIPEstat BGP, rDNS, TCP RTT)
-    #[arg(short = 'd', long = "deep")]
+    /// Force deep verification (Globalping latency, RIPE IPmap, RIPEstat BGP, rDNS, TCP RTT)
+    #[arg(short = 'd', long = "deep", conflicts_with = "no_verify")]
     pub deep: bool,
+
+    /// Skip automatic active verification when GeoIP providers disagree by >= 300 km
+    #[arg(long = "no-verify", conflicts_with = "deep")]
+    pub no_verify: bool,
 
     /// Compact single-line output per IP
     #[arg(short = 's', long = "short", conflicts_with_all = ["json", "ip_only"])]
@@ -66,7 +70,7 @@ pub struct Cli {
     #[arg(short = 'p', long = "providers", value_name = "LIST")]
     pub providers: Option<String>,
 
-    /// Per-provider HTTP timeout in milliseconds (default: 3000; --deep defaults to 5000 for RDAP/BGP)
+    /// Per-provider HTTP timeout in milliseconds (default: 3000; --deep defaults to 5000 for active/BGP verification)
     #[arg(short = 't', long = "timeout", value_name = "MS")]
     pub timeout: Option<u64>,
 
@@ -210,6 +214,7 @@ mod tests {
                 .is_err()
         );
         assert!(Cli::try_parse_from(["iploc", "--ip-only", "--json"]).is_err());
+        assert!(Cli::try_parse_from(["iploc", "--deep", "--no-verify"]).is_err());
     }
 
     #[test]

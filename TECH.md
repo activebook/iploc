@@ -24,7 +24,6 @@ Keep dependencies lean and well-maintained:
 | `serde_json` | JSON parsing & `--json` output |
 | `thiserror` | Strongly typed library/CLI error enum (`IplocError`) with exit-code mapping |
 | `futures` | `join_all` / concurrent provider execution |
-| `ipnet` | Parsing & matching CIDR prefixes in RFC 8805 geofeeds |
 | `hickory-resolver` | Async cross-platform PTR (rDNS) and A/AAAA resolution |
 | `owo-colors` | `supports-colors` — zero-alloc ANSI colors honoring `NO_COLOR` & TTY |
 | `indicatif` | Clean stderr spinner in interactive TTY default mode only |
@@ -32,7 +31,7 @@ Keep dependencies lean and well-maintained:
 | `is-terminal` (or `std::io::IsTerminal`) | Use `std::io::IsTerminal` (stable in Rust std!) — no extra crate needed |
 
 **Dev-dependencies**:
-- `wiremock` — deterministic offline HTTP mock tests for every provider, discovery endpoint, RDAP, geofeed, and RIPEstat
+- `wiremock` — deterministic offline HTTP mock tests for every provider, discovery endpoint, Globalping, RIPE IPmap, and RIPEstat
 - `assert_cmd` + `predicates` — end-to-end CLI binary flag & output tests
 
 ---
@@ -57,9 +56,10 @@ iploc/
 │   ├── cli.rs                     # clap structs, validation, Target parsing
 │   ├── model.rs                   # Core domain models (ProviderResult, Consensus, DeepInfo, Report)
 │   ├── classify.rs                # Private/bogon/loopback/CGNAT/link-local IP detection
+│   ├── geo.rs                     # Haversine distance, centroid filtering, 150 km metro clustering
 │   ├── http.rs                    # reqwest Client builder (IPv4/IPv6 bind, proxy, timeout, UA)
 │   ├── discovery.rs               # Public exit IPv4 & IPv6 discovery with fallback endpoints
-│   ├── consensus.rs               # Voting, conflict detection, median coords, ASN/flag merging
+│   ├── consensus.rs               # Voting, spatial split detection, auto-verify triggers
 │   ├── providers/
 │   │   ├── mod.rs                 # GeoProvider trait, ProviderRegistry, parallel runner
 │   │   ├── ip_api.rs              # ip-api.com
@@ -72,12 +72,13 @@ iploc/
 │   │   ├── ipapiis.rs             # api.ipapi.is (auto-enabled by IPAPIIS_KEY; explicit keyless)
 │   │   └── extra.rs               # ipguide, iplocate, dbip, ipquery, ip9
 │   ├── deep/
-│   │   ├── mod.rs                 # Deep verification orchestrator + verdict synthesizer
-│   │   ├── rdap.rs                # rdap.org lookup, parent traversal (rel="up"), org/dates
-│   │   ├── geofeed.rs             # RFC 8805 geofeed URL extraction, CSV parsing, CIDR match
+│   │   ├── mod.rs                 # Verification orchestrator (auto-trigger & --deep)
+│   │   ├── adjudicate.rs          # Physics-based speed-of-light, Anycast & fallback verdict engine
+│   │   ├── globalping.rs          # Keyless Globalping ICMP -> TCP:443 -> TCP:80 active probing
+│   │   ├── ipmap.rs               # Keyless RIPE IPmap passive latency cache & Anycast lookup
 │   │   ├── bgp.rs                 # RIPEstat prefix-overview, looking-glass, routing-history
-│   │   ├── communities.rs         # BGP community decoder (NTT AS2914, Cogent, Lumen, ISO-3166)
-│   │   └── probe.rs               # Async rDNS (PTR) & TCP RTT probe (ports 443/80)
+│   │   ├── communities.rs         # BGP community decoder (NTT AS2914, Cogent, ISO-3166)
+│   │   └── probe.rs               # Async rDNS PTR hints & TCP connect + RST RTT ([443,80,22,53])
 │   └── render/
 │       ├── mod.rs                 # Output dispatcher (Default, Short, Json, IpOnly)
 │       ├── human.rs               # Rich default terminal formatter (cards, tables, colors)
@@ -85,10 +86,9 @@ iploc/
 │       └── json.rs                # Schema-v1 --json serializer
 └── tests/
     ├── providers_mock.rs          # wiremock tests for every provider + error/timeout/429 cases
-    ├── consensus_tests.rs         # unanimous, majority, conflict, tie-breaking, bogon tests
-    ├── deep_mock.rs               # wiremock tests for RDAP, broken parent geofeed, BGP communities
-    ├── cli_e2e.rs                 # assert_cmd tests for flags, --json, --short, exit codes
-    └── fixtures/                  # Sanitized real JSON/CSV snapshots (e.g., 108.165.201.139)
+    ├── consensus_tests.rs         # unanimous, majority, conflict, regional split, metro merge
+    ├── deep_mock.rs               # wiremock tests for Globalping fallback, IPmap, BGP & adjudicator
+    └── cli_e2e.rs                 # assert_cmd tests for flags, --json, --short, exit codes
 ```
 
 ---
@@ -215,82 +215,71 @@ Each provider struct stores `base_url: String` (defaulting to the production URL
 
 ---
 
-## 6. Deep Verification Engine (`src/deep/`)
+## 6. Verification & Active Adjudication Engine (`src/deep/`)
 
-All `--deep` sub-tasks run **concurrently** (`tokio::join!`) with a default 5000 ms timeout per request:
+Triggered automatically when GeoIP clusters disagree by `>= 300 km` (or `cross_border_metro`), or forced via `--deep` (and opted out via `--no-verify`).
 
-### 6.1 RDAP Ownership (`src/deep/rdap.rs`)
-1. `GET https://rdap.org/ip/{ip}` (follows 302 redirect to authoritative RIR: ARIN, RIPE, APNIC, LACNIC, AFRINIC).
-2. Extract:
-   - `cidr` (from `cidr0_cidrs` or `startAddress`–`endAddress`)
-   - `handle`, `name`, `type` (`ALLOCATION`, `REALLOCATED`, etc.)
-   - `registrant` org name & country (from `entities` where `roles` contains `"registrant"`, parsing `vcardArray` `fn` and `adr`)
-   - `last_changed` / `registration` event dates
-   - Direct geofeed URL: check `links` where `rel == "geofeed"`, or regex `(?i)geofeed[:\s]+(https?://\S+)` in `remarks[].description[]`.
-3. **Parent lookup (1 hop)**: If `links` has an entry with `rel == "up"`, fetch it to extract parent `cidr`, parent registrant org, and any **inherited geofeed URL**.
+### 6.1 Keyless Globalping Active Probing (`src/deep/globalping.rs`)
+1. Cache `GET https://api.globalping.io/v1/probes` locally (1-hour TTL, gzipped, no API key).
+2. Select **2 probes per candidate cluster** (up to 3 clusters separated by `>= 150 km`), favoring probes matching the target ASN within `250 km` and otherwise maximizing ASN diversity. Only attach `"state"` for US (`country == "US"`).
+3. Run fast ping ladder (**no traceroute/MTR**, `packets: 2` per stage, reusing measurement IDs across fallbacks):
+   - Stage 1: `ICMP`
+   - Stage 2: `TCP:443` (or `TCP:80` first if local probe showed `80` open and `443` closed)
+   - Stage 3: `TCP:80` (or `TCP:443`)
+4. Handle HTTP `422` by relaxing `asn` -> `city` once; fail gracefully on HTTP `429` (`250 free tests/hour`).
 
-### 6.2 RFC 8805 Geofeed Verification (`src/deep/geofeed.rs`)
-1. If a direct or inherited geofeed URL was found in RDAP:
-   - Validate scheme is `http` or `https` and cap download size (e.g., max **2 MiB**) to prevent abuse/memory blowup.
-   - Parse CSV lines per RFC 8805 (`ip_prefix,alpha2code,region,city,postal_code`), ignoring `#` comments and trimming stray whitespace/tabs around fields (real-world bug observed in `acedatacenter.com/geofeed.csv`: `108.165.201.0/24\t,US,US-UT,Orem,84097`).
-   - Find the **longest-prefix-match** (`IpNet::contains(&ip)` with maximum `prefix_len()`) covering the target IP.
-   - Record whether the geofeed is `direct` or `inherited` from a parent CIDR.
+### 6.2 Keyless Check-Host.cc Worldwide Fallback & Third-Location Locator (`src/deep/checkhost.rs`)
+Used as a **1-request-credit** worldwide safety net (`https://api.check-host.cc`, no API key required):
+1. **Fallback trigger**: Runs `ICMP` -> `TCP:443` -> `TCP:80` (omitting `region` so `api.check-host.cc` fans out across all ~59 active nodes for 1 credit) if Globalping fails/rate-limits or drops probes when local TCP saw port 443/80 open.
+2. **Third-location locator trigger**: When Globalping succeeds on protocol `P` yet detects a third-location anomaly, runs one worldwide Check-Host.cc sweep on `P` and merges results (`source: "globalping+check-host.cc"`).
+3. **Node sanitization**: Filters out Tor exit nodes (`countryCode == "T1"` / `continent == "AN"`), fills `null` coordinates and overrides corrupted coordinates via a curated city-coordinate table + country centroid sanity checks, and clamps integer `0 ms` replies to `0.5 ms`.
 
-### 6.3 BGP Routing & Communities (`src/deep/bgp.rs` & `communities.rs`)
+### 6.3 RIPE IPmap Passive Cache (`src/deep/ipmap.rs`)
+- `GET https://ipmap-api.ripe.net/v1/locate/{ip}/best?client=iploc` (2500 ms timeout).
+- Extracts cached RIPE Atlas `minRtt`, speed-of-light radius, and `anycast` / `numClusters`. If `anycast == true` and `num_clusters >= 3`, short-circuits Globalping immediately.
+
+### 6.4 BGP Routing & Communities (`src/deep/bgp.rs` & `communities.rs`)
 Query RIPEstat public JSON APIs concurrently:
 1. **Prefix Overview**: `https://stat.ripe.net/data/prefix-overview/data.json?resource={ip}`
-   - Extracts announced `prefix` (e.g., `108.165.201.0/24`) and current `asns` (`[{asn, holder}]`).
-2. **Looking Glass**: `https://stat.ripe.net/data/looking-glass/data.json?resource={prefix}`
-   - Scans BGP `community` strings across RRCs to decode known geographic ingress communities:
-     - **NTT (`AS2914`)**: `2914:1xxx` city/PoP table (e.g. Tokyo `1408`, Osaka `1403`, Singapore `1405`, Hong Kong `1409`, Frankfurt/Dusseldorf `1201`, Amsterdam `1206`, London `1203`, Paris `1205`, Ashburn `1001`, San Jose/SF `1008`, Los Angeles `1005`, New York `1009`, Seattle `1007`, Dallas `1004`, etc.) and `2914:2xxx`/`3xxx` country/regional tags (only evaluated when `2914` is directly adjacent to the origin ASN).
-     - **Standard ISO-3166 numeric country communities** (`65102:<iso3>`, e.g., `65102:392` -> `392` = Japan, `840` = US, `702` = SG, `276` = DE, `826` = GB, etc.).
-     - **Cogent (`AS174`)** country (`174:22009..22014`) & regional (`174:21001..21401`) tags when `174` is adjacent to the origin ASN.
-   - Never guess unknown communities—only emit decoded signals backed by the curated lookup table, along with the raw community token for auditability.
-3. **Routing History** (lightweight summary): `https://stat.ripe.net/data/routing-history/data.json?resource={prefix}&starttime=<12_months_ago>`
-   - Counts distinct origin ASNs in the past 12 months (`asn_churn_12m`). If `>= 2`, flags active IP leasing/reassignment.
+2. **Looking Glass**: `https://stat.ripe.net/data/looking-glass/data.json?resource={prefix}` (NTT `AS2914`, Cogent `AS174`, ISO-3166 `65102:*`).
+3. **Routing History**: `https://stat.ripe.net/data/routing-history/data.json?resource={prefix}&starttime=<12_months_ago>`
 
-### 6.4 Local Network Signals (`src/deep/probe.rs`)
-1. **Reverse DNS (PTR)**: Async lookup via `hickory-resolver` (`TokioResolver::builder_tokio()`) with 2000 ms timeout.
-2. **Local TCP RTT**: Attempt non-privileged TCP connect (`tokio::net::TcpStream::connect`) to port `443` (fallback `80`) with 2000 ms timeout; measure elapsed milliseconds. (TCP connect works on Linux, macOS, and Windows without root/CAP_NET_RAW privileges, unlike raw ICMP sockets.) If both ports refuse/timeout, report `unreachable (ports 443/80 closed)`.
+### 6.5 Local Network Signals (`src/deep/probe.rs`)
+1. **Reverse DNS (PTR)** + conservative PTR geo-hint extraction (cloud regions, backbone tags/IATAs, Chinese provincial reverse zones).
+2. **Local TCP Connect + RST RTT**: Probes `[443, 80, 22, 53]` concurrently without root privileges, recording both `SYN-ACK` (`Open`) and genuine remote `ConnectionRefused` (`Reset` when unproxied and `>= 1 ms`).
 
-### 6.5 Verdict Synthesizer (`src/deep/mod.rs`)
-Deterministic, explainable rules (no black-box ML):
-1. Collect geographic country/city hints from decoded **BGP ingress communities**.
-2. If BGP looking glass shows **3 or more distinct countries simultaneously**, classify as an **Anycast network** (`confidence: medium`, `country_code: null`) rather than picking a single fixed host city.
-3. Else if BGP communities provide a consistent country `C_bgp`:
-   - Set verdict country = `C_bgp` (and city if a PoP community like `2914:1408` specifies one), confidence = `high`.
-   - If RFC 8805 geofeed reports `C_geo != C_bgp`, flag `geofeed_mismatch = true` and generate explanation noting whether the geofeed is `inherited` from a parent block.
-4. Else if providers have a clear `unanimous`/`majority` country matching direct geofeed, confirm with `high`/`medium` confidence.
-5. Else report `inconclusive` with all gathered evidence (RDAP, geofeed, BGP origin ASN, churn, RTT) so the user can decide.
+### 6.6 Physics-Based Adjudicator (`src/deep/adjudicate.rs`)
+1. **Anycast Detection First**: Active probe disjoint speed-of-light disks (`> 1000 km`, requiring `>= 2` disjoint pairs on worldwide sweeps), RIPE IPmap `anycast`, or BGP communities in `>= 3` countries.
+2. **Speed-of-Light Elimination**: Refute any cluster `C` where `haversine(probe, C) > 102.1 * rtt + 150 km`. Score survivors by nearest effective RTT (`r - d / 68.0`) and global L1 residual.
+3. **Third-Location Locator / Warning**: When all candidates are refuted or local RTT is elevated (`> 40 ms` hosting / `> 55 ms` general), Check-Host.cc worldwide probes pinpoint the actual region if an uncontradicted probe lies within `25 ms` (`method: "active_<proto>_global"`); otherwise downgrade confidence and warn.
+4. **Passive Fallback**: Cross-border metro (`< 150 km`) -> BGP communities (guarded against foreign transit peering overriding `RegionalConflict` or stable single-country consensus) -> RIPE IPmap cached RTT -> uncontested consensus -> inconclusive.
 
 ---
 
 ## 7. Security, Privacy & Reliability Guardrails
 
-- **No untrusted redirects / SSRF concerns**: Geofeed URLs fetched in `--deep` mode must only use `http://` or `https://`, must have a strict 2 MiB body cap, and 5 s timeout.
-- **No secrets in code or output**: Read optional keys (`IPINFO_TOKEN`, `IP2LOCATION_KEY`) exclusively from environment variables; never print them in debug logs, errors, or `--json` output.
-- **Private/Bogon guard (`src/classify.rs`)**: Detect non-global IPs before any network call:
-  - IPv4: `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10` (CGNAT), `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.2.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `224.0.0.0/4`, `240.0.0.0/4`.
-  - IPv6: `::`, `::1`, `fc00::/7` (ULA), `fe80::/10` (link-local), `ff00::/8` (multicast), `2001:db8::/32` (documentation).
-- **Concurrency bounds**: Use a semaphore (e.g., max 4 concurrent target IPs in batch mode) so multi-IP runs stay fast without triggering 429s.
+- **No secrets in code or output**: Read optional GeoIP keys (`IPINFO_TOKEN`, `IP2LOCATION_KEY`, `IPGEOLOCATION_KEY`, `IPAPIIS_KEY`) exclusively from environment variables; never print them in debug logs, errors, or `--json` output. Active probing (`Globalping`, `Check-Host.cc`, `RIPE IPmap`, `RIPEstat`) is 100% keyless.
+- **Private/Bogon guard (`src/classify.rs`)**: Detect non-global IPs before any network call.
+- **Concurrency bounds**: Use a semaphore (max 4 concurrent target IPs in batch mode).
 
 ---
 
 ## 8. Testing & CI Strategy
 
 1. **Unit tests**:
+   - `geo.rs`: Haversine accuracy & antipodes, placeholder centroid filtering, metro clustering.
    - `classify.rs`: private/public/CGNAT/ULA/link-local IPv4 & IPv6 coverage.
-   - `consensus.rs`: unanimous, majority, 3-vs-3 split, single provider, tie-breakers, coordinate median, ASN parsing.
-   - `geofeed.rs`: RFC 8805 parsing, comments, stray tabs/spaces (regression test for `108.165.201.0/24\t,US,US-UT,Orem,84097`), longest-prefix match.
-   - `communities.rs`: NTT `2914:1408` -> Tokyo JP, `65102:392` -> Japan JP, unknown tokens ignored cleanly.
-   - `render/*.rs`: snapshot/assertion tests for default, `--short`, `--json` (verify `serde_json::from_str` succeeds and has zero ANSI codes).
+   - `ipmap.rs`, `globalping.rs`, & `checkhost.rs`: IPmap JSON parsing, probe selection, US-only `state`, Tor filtering, null/corrupt coordinate repair.
+   - `communities.rs` & `probe.rs`: NTT/Cogent/ISO communities, PTR geo hints.
+   - `render/*.rs`: CJK column width alignment & ANSI-free JSON validation.
 2. **Offline Mock Integration Tests (`wiremock`)**:
-   - Every provider tested against real sanitized JSON fixtures (`tests/fixtures/`), plus malformed JSON, HTTP 429, HTTP 500, and timeout tests.
-   - Full `--deep` pipeline tested against sanitized `108.165.201.139` fixtures verifying the exact verdict: `Tokyo, JP` via NTT `2914:1408` + broken inherited parent geofeed detection.
+   - `tests/providers_mock.rs`: every provider + malformed JSON, HTTP 429, HTTP 500, timeouts.
+   - `tests/consensus_tests.rs`: unanimous, majority, conflict, `RegionalConflict`, cross-border metro, borderline spread.
+   - `tests/deep_mock.rs`: Globalping `ICMP -> TCP:443 -> TCP:80` fallback, `422` relaxation, `429` -> Check-Host.cc worldwide fallback, third-location locator sweep, RIPE IPmap Anycast short-circuit, disjoint SOL Anycast, third-location warnings.
 3. **Optional Live Smoke Test (`#[ignore]`)**:
    - Tagged `#[ignore]` so `cargo test` always passes offline/deterministically; runnable via `cargo test -- --ignored`.
 4. **GitHub Actions (`.github/workflows/ci.yml`)**:
-   - `cargo fmt --check`
-   - `cargo clippy --all-targets -- -D warnings`
+   - `cargo fmt --all -- --check`
+   - `cargo clippy --all-targets --all-features -- -D warnings`
    - `cargo test`
    - Release build matrix on `ubuntu-latest`, `macos-latest`, `windows-latest`.

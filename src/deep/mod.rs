@@ -1,268 +1,244 @@
-use std::collections::HashMap;
+use std::cmp::Ordering;
 use std::net::IpAddr;
+use std::path::PathBuf;
 
 use reqwest::Client;
 
-use crate::model::{
-    BgpInfo, Consensus, ConsensusStatus, DeepInfo, DeepVerdict, GeofeedInfo, GeofeedScope,
-    RdapInfo, VerdictConfidence,
-};
+use crate::model::{ActiveProbeSummary, Consensus, DeepInfo, ProbeProtocol, VantageMeasurement};
 
+pub mod adjudicate;
 pub mod bgp;
+pub mod checkhost;
 pub mod communities;
-pub mod geofeed;
+pub mod globalping;
+pub mod ipmap;
 pub mod probe;
-pub mod rdap;
 
 #[derive(Debug, Clone)]
 pub struct DeepEndpoints {
-    pub rdap_base: String,
     pub ripestat_base: String,
+    pub ipmap_base: String,
+    pub globalping_base: String,
+    pub checkhost_base: String,
+    pub probe_cache_path: Option<PathBuf>,
+    pub globalping_poll_ms: u64,
+    pub globalping_stage_timeout_ms: u64,
+    pub checkhost_poll_ms: u64,
+    pub checkhost_stage_timeout_ms: u64,
 }
 
 impl Default for DeepEndpoints {
     fn default() -> Self {
         Self {
-            rdap_base: "https://rdap.org".to_string(),
             ripestat_base: "https://stat.ripe.net".to_string(),
+            ipmap_base: "https://ipmap-api.ripe.net".to_string(),
+            globalping_base: "https://api.globalping.io".to_string(),
+            checkhost_base: "https://api.check-host.cc".to_string(),
+            probe_cache_path: globalping::default_probe_cache_path(),
+            globalping_poll_ms: 550,
+            globalping_stage_timeout_ms: 7000,
+            checkhost_poll_ms: 500,
+            checkhost_stage_timeout_ms: 4000,
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_deep_verification(
     client: &Client,
     ip: IpAddr,
     consensus: &Consensus,
     timeout_ms: u64,
     endpoints: &DeepEndpoints,
+    run_globalping: bool,
+    auto_triggered: bool,
+    is_proxied: bool,
 ) -> DeepInfo {
-    let (rdap_res, bgp_res, net_res) = tokio::join!(
-        rdap::fetch_rdap_info(client, &endpoints.rdap_base, ip),
+    let (bgp_res, ipmap_res, net_res) = tokio::join!(
         bgp::fetch_bgp_info(client, &endpoints.ripestat_base, ip),
-        probe::probe_network(ip, timeout_ms),
+        ipmap::fetch_ipmap_info(client, &endpoints.ipmap_base, ip),
+        probe::probe_network(ip, timeout_ms, is_proxied),
     );
 
-    let geofeed = resolve_geofeed(client, &rdap_res, ip).await;
-    let verdict = synthesize_verdict(consensus, &rdap_res, geofeed.as_ref(), &bgp_res);
+    let ipmap_proves_anycast =
+        ipmap_res.anycast == Some(true) && ipmap_res.num_clusters.unwrap_or(0) >= 3;
+
+    let mut active_probe: Option<ActiveProbeSummary> =
+        if run_globalping && !ipmap_proves_anycast && !consensus.clusters.is_empty() {
+            let target_asn = bgp_res.origin_asns.first().copied().or(consensus.asn);
+            Some(
+                globalping::run_globalping_adjudication(
+                    client,
+                    &endpoints.globalping_base,
+                    ip,
+                    &consensus.clusters,
+                    target_asn,
+                    &net_res.open_tcp_ports,
+                    is_proxied,
+                    endpoints.probe_cache_path.as_deref(),
+                    endpoints.globalping_poll_ms,
+                    endpoints.globalping_stage_timeout_ms,
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+
+    // Trigger A: Keyless Check-Host.cc fallback when Globalping fails or drops a TCP-reachable IP.
+    if let Some(gp) = &mut active_probe
+        && gp.protocol_used.is_none()
+        && should_fallback_to_checkhost(gp, &net_res.open_tcp_ports)
+    {
+        let protocols = choose_checkhost_ladder(gp, &net_res.open_tcp_ports, is_proxied);
+        let ch = checkhost::run_checkhost_adjudication(
+            client,
+            &endpoints.checkhost_base,
+            ip,
+            &consensus.clusters,
+            &protocols,
+            endpoints.checkhost_poll_ms,
+            endpoints.checkhost_stage_timeout_ms,
+        )
+        .await;
+
+        if ch.protocol_used.is_some() {
+            active_probe = Some(ch);
+        } else if let Some(ch_err) = ch.error {
+            let prev = gp.error.take().unwrap_or_default();
+            if prev.is_empty() {
+                gp.error = Some(format!("Check-Host.cc fallback failed ({ch_err})"));
+            } else {
+                gp.error = Some(format!("{prev}; Check-Host.cc fallback failed ({ch_err})"));
+            }
+        }
+    }
+
+    let mut verdict = adjudicate::adjudicate(
+        consensus,
+        active_probe.as_ref(),
+        Some(&ipmap_res),
+        &bgp_res,
+        &net_res,
+    );
+
+    // Trigger B: One worldwide Check-Host.cc sweep to pinpoint third-location anomalies.
+    if let Some(gp) = &active_probe
+        && let Some(proto) = gp.protocol_used
+        && verdict.warning.is_some()
+        && !verdict.is_anycast
+        && gp.source == "globalping"
+    {
+        let ch = checkhost::run_checkhost_adjudication(
+            client,
+            &endpoints.checkhost_base,
+            ip,
+            &consensus.clusters,
+            &[proto],
+            endpoints.checkhost_poll_ms,
+            endpoints.checkhost_stage_timeout_ms,
+        )
+        .await;
+
+        if ch.protocol_used.is_some() {
+            let merged_probes = merge_probe_measurements(&gp.probes, &ch.probes);
+            let min_pairs = if merged_probes.len() >= 10 { 2 } else { 1 };
+            let anycast_detected =
+                globalping::detect_pairwise_anycast_min_pairs(&merged_probes, min_pairs);
+            active_probe = Some(ActiveProbeSummary {
+                source: "globalping+check-host.cc".to_string(),
+                protocol_used: Some(proto),
+                protocols_tried: gp.protocols_tried.clone(),
+                probes: merged_probes,
+                anycast_detected,
+                third_location_warning: None,
+                error: None,
+            });
+            verdict = adjudicate::adjudicate(
+                consensus,
+                active_probe.as_ref(),
+                Some(&ipmap_res),
+                &bgp_res,
+                &net_res,
+            );
+        }
+    }
+
+    if let (Some(act), Some(warn)) = (&mut active_probe, &verdict.warning) {
+        act.third_location_warning = Some(warn.clone());
+    }
 
     DeepInfo {
-        rdap: rdap_res,
-        geofeed,
+        auto_triggered,
         bgp: bgp_res,
+        ipmap: Some(ipmap_res),
+        active_probe,
         network: net_res,
         verdict,
     }
 }
 
-async fn resolve_geofeed(client: &Client, rdap_res: &RdapInfo, ip: IpAddr) -> Option<GeofeedInfo> {
-    if let Some(alloc) = &rdap_res.allocation
-        && let Some(url) = &alloc.geofeed_url
-    {
-        return Some(geofeed::fetch_and_match_geofeed(client, url, GeofeedScope::Direct, ip).await);
-    }
-    if let Some(parent) = &rdap_res.parent
-        && let Some(url) = &parent.geofeed_url
-    {
-        return Some(
-            geofeed::fetch_and_match_geofeed(client, url, GeofeedScope::Inherited, ip).await,
-        );
-    }
-    None
+fn should_fallback_to_checkhost(gp: &ActiveProbeSummary, open_tcp_ports: &[u16]) -> bool {
+    let tcp_reachable = open_tcp_ports.contains(&443) || open_tcp_ports.contains(&80);
+    let dropped_only = gp
+        .error
+        .as_deref()
+        .is_some_and(|e| e.starts_with("target dropped"));
+    !dropped_only || tcp_reachable
 }
 
-pub fn synthesize_verdict(
-    consensus: &Consensus,
-    rdap_res: &RdapInfo,
-    geofeed: Option<&GeofeedInfo>,
-    bgp_res: &BgpInfo,
-) -> DeepVerdict {
-    // Tally country codes supported by BGP geographic communities.
-    // Carrier MSA/country tags (e.g. NTT 2914:1408) carry higher weight than generic ISO tags.
-    let mut bgp_country_scores: HashMap<String, (usize, String, Option<String>)> = HashMap::new();
-    for sig in &bgp_res.geo_signals {
-        let Some(cc) = &sig.country_code else {
-            continue;
-        };
-        let weight = if sig.city.is_some() {
-            3
-        } else if !sig.carrier.starts_with("ISO") {
-            2
-        } else {
-            1
-        };
-        let country = sig.country.clone().unwrap_or_else(|| cc.clone());
-        bgp_country_scores
-            .entry(cc.clone())
-            .and_modify(|(score, _, city)| {
-                *score += weight;
-                if city.is_none() && sig.city.is_some() {
-                    *city = sig.city.clone();
-                }
-            })
-            .or_insert((weight, country, sig.city.clone()));
-    }
-
-    let mut ranked_bgp: Vec<(String, usize, String, Option<String>)> = bgp_country_scores
-        .into_iter()
-        .map(|(cc, (score, country, city))| (cc, score, country, city))
-        .collect();
-    ranked_bgp.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-    // If BGP looking-glass carrier communities point to >= 3 distinct countries simultaneously,
-    // the prefix is Anycast rather than hosted in a single physical city.
-    if ranked_bgp.len() >= 3 {
-        let regions: Vec<String> = ranked_bgp.iter().map(|(cc, _, _, _)| cc.clone()).collect();
-        let region_list = regions.join(", ");
-        let sample_tokens: Vec<String> = bgp_res
-            .geo_signals
-            .iter()
-            .filter(|s| s.city.is_some())
-            .take(4)
-            .map(|s| s.token.clone())
-            .collect();
-        let token_note = if sample_tokens.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", sample_tokens.join(", "))
-        };
-        return DeepVerdict {
-            confidence: VerdictConfidence::Medium,
-            country_code: None,
-            country: None,
-            city: None,
-            geofeed_mismatch: false,
-            summary: format!(
-                "Anycast network — simultaneously announced across {} countries ({region_list})",
-                ranked_bgp.len()
-            ),
-            explanation: format!(
-                "BGP looking glass shows active carrier ingress in multiple regions simultaneously{token_note}. Anycast routes traffic to the nearest PoP rather than a single fixed host city."
-            ),
-        };
-    }
-
-    let top_bgp = ranked_bgp.first();
-    let second_bgp = ranked_bgp.get(1);
-    let bgp_is_consistent =
-        top_bgp.is_some() && second_bgp.is_none_or(|s| top_bgp.is_some_and(|t| t.1 > s.1));
-
-    let gf_cc = geofeed.and_then(|g| g.country_code.as_deref());
-    let gf_scope = geofeed.map(|g| g.scope);
-
-    if bgp_is_consistent && let Some((bgp_cc, _, bgp_country, bgp_city)) = top_bgp {
-        let geofeed_mismatch = gf_cc.is_some_and(|c| !c.eq_ignore_ascii_case(bgp_cc));
-
-        let place = match bgp_city {
-            Some(city) => format!("{city}, {bgp_country} ({bgp_cc})"),
-            None => format!("{bgp_country} ({bgp_cc})"),
-        };
-        let summary = format!("Likely physically hosted in {place}");
-
-        let primary_sig = bgp_res
-            .geo_signals
-            .iter()
-            .find(|s| s.country_code.as_deref() == Some(bgp_cc.as_str()));
-        let sig_desc = primary_sig
-            .map(|s| format!("{} {}", s.carrier, s.token))
-            .unwrap_or_else(|| "BGP routing communities".to_string());
-
-        let mut explanation = format!("Confirmed by BGP transit ingress ({sig_desc}).");
-        if geofeed_mismatch {
-            let gf_place = geofeed
-                .and_then(|g| match (&g.city, g.country_code.as_deref()) {
-                    (Some(c), Some(cc)) => Some(format!("{cc}/{c}")),
-                    (None, Some(cc)) => Some(cc.to_string()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "other region".to_string());
-            if gf_scope == Some(GeofeedScope::Inherited) {
-                let parent_cidr = rdap_res
-                    .parent
-                    .as_ref()
-                    .and_then(|p| p.cidr.as_deref())
-                    .unwrap_or("the parent block");
-                explanation.push_str(&format!(
-                    " Conflicting {gf_place} results trace to an inherited RFC 8805 geofeed on {parent_cidr}."
-                ));
-            } else {
-                explanation.push_str(&format!(
-                    " Conflicting {gf_place} results match a stale RFC 8805 geofeed entry."
-                ));
-            }
+fn choose_checkhost_ladder(
+    gp: &ActiveProbeSummary,
+    open_tcp_ports: &[u16],
+    is_proxied: bool,
+) -> Vec<ProbeProtocol> {
+    let dropped_icmp = gp
+        .error
+        .as_deref()
+        .is_some_and(|e| e.starts_with("target dropped"))
+        && gp.protocols_tried.contains(&ProbeProtocol::Icmp);
+    if dropped_icmp && !is_proxied {
+        if open_tcp_ports.contains(&443) && open_tcp_ports.contains(&80) {
+            return vec![
+                ProbeProtocol::Tcp443,
+                ProbeProtocol::Tcp80,
+                ProbeProtocol::Icmp,
+            ];
+        } else if open_tcp_ports.contains(&443) {
+            return vec![
+                ProbeProtocol::Tcp443,
+                ProbeProtocol::Icmp,
+                ProbeProtocol::Tcp80,
+            ];
+        } else if open_tcp_ports.contains(&80) {
+            return vec![
+                ProbeProtocol::Tcp80,
+                ProbeProtocol::Icmp,
+                ProbeProtocol::Tcp443,
+            ];
         }
-        if let Some(churn) = bgp_res.asn_churn_12m
-            && churn >= 2
-        {
-            explanation.push_str(&format!(
-                " Prefix changed across {churn} origin ASNs in the past 12 months."
-            ));
-        }
-
-        return DeepVerdict {
-            confidence: VerdictConfidence::High,
-            country_code: Some(bgp_cc.clone()),
-            country: Some(bgp_country.clone()),
-            city: bgp_city.clone(),
-            geofeed_mismatch,
-            summary,
-            explanation,
-        };
     }
+    globalping::choose_protocol_ladder(open_tcp_ports, is_proxied).to_vec()
+}
 
-    // Fallback when no decisive BGP geo-communities are visible.
-    if matches!(
-        consensus.status,
-        ConsensusStatus::Unanimous | ConsensusStatus::Majority
-    ) && let (Some(cc), Some(country)) = (&consensus.country_code, &consensus.country)
-    {
-        let gf_matches = gf_cc.is_some_and(|c| c.eq_ignore_ascii_case(cc));
-        let geofeed_mismatch = gf_cc.is_some_and(|c| !c.eq_ignore_ascii_case(cc));
-        let place = match &consensus.city {
-            Some(city) => format!("{city}, {country} ({cc})"),
-            None => format!("{country} ({cc})"),
-        };
-        let conf = if gf_matches && consensus.status == ConsensusStatus::Unanimous {
-            VerdictConfidence::High
-        } else {
-            VerdictConfidence::Medium
-        };
-        let mut explanation = if gf_matches {
-            "GeoIP provider consensus aligns with published RFC 8805 geofeed.".to_string()
-        } else {
-            "No BGP location communities were observed; relying on multi-provider consensus."
-                .to_string()
-        };
-        if geofeed_mismatch {
-            explanation
-                .push_str(" Note: an inherited/published geofeed points to a different country.");
-        }
-        return DeepVerdict {
-            confidence: conf,
-            country_code: Some(cc.clone()),
-            country: Some(country.clone()),
-            city: consensus.city.clone(),
-            geofeed_mismatch,
-            summary: format!("Consistent with {place}"),
-            explanation,
-        };
-    }
-
-    let mut explanation = "BGP routing tables showed no unambiguous carrier location communities to break provider disagreement.".to_string();
-    if let Some(churn) = bgp_res.asn_churn_12m
-        && churn >= 2
-    {
-        explanation.push_str(&format!(
-            " Prefix saw {churn} origin ASNs in 12 months, suggesting recent IP leasing or migration."
-        ));
-    }
-
-    DeepVerdict {
-        confidence: VerdictConfidence::Inconclusive,
-        country_code: None,
-        country: None,
-        city: None,
-        geofeed_mismatch: false,
-        summary: "Inconclusive — no decisive BGP location communities observed".to_string(),
-        explanation,
-    }
+fn merge_probe_measurements(
+    primary: &[VantageMeasurement],
+    worldwide: &[VantageMeasurement],
+) -> Vec<VantageMeasurement> {
+    let mut merged = Vec::with_capacity(primary.len() + worldwide.len());
+    merged.extend(primary.iter().cloned());
+    merged.extend(worldwide.iter().cloned());
+    merged.sort_by(|a, b| match (a.min_rtt_ms, b.min_rtt_ms) {
+        (Some(ra), Some(rb)) => ra
+            .total_cmp(&rb)
+            .then_with(|| a.country_code.cmp(&b.country_code))
+            .then_with(|| a.city.cmp(&b.city)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => a
+            .country_code
+            .cmp(&b.country_code)
+            .then_with(|| a.city.cmp(&b.city)),
+    });
+    merged
 }

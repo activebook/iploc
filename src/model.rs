@@ -127,6 +127,7 @@ pub enum ConsensusStatus {
     Unanimous,
     Majority,
     Conflict,
+    RegionalConflict,
     Single,
     NoData,
     NonPublic,
@@ -138,6 +139,20 @@ pub struct CountryVote {
     pub country: String,
     pub count: usize,
     pub cities: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocationCluster {
+    pub id: usize,
+    pub country_code: String,
+    pub country: String,
+    pub region: Option<String>,
+    pub city: Option<String>,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub count: usize,
+    pub providers: Vec<String>,
+    pub approx_coords: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,48 +169,11 @@ pub struct Consensus {
     pub org: Option<String>,
     pub flags: RiskFlags,
     pub country_votes: Vec<CountryVote>,
+    pub clusters: Vec<LocationCluster>,
+    pub max_distance_km: f64,
+    pub cross_border_metro: bool,
     pub responded: usize,
     pub queried: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RdapBlockInfo {
-    pub cidr: Option<String>,
-    pub handle: Option<String>,
-    pub name: Option<String>,
-    pub allocation_type: Option<String>,
-    pub registrant: Option<String>,
-    pub registrant_country: Option<String>,
-    pub last_changed: Option<String>,
-    pub geofeed_url: Option<String>,
-    pub parent_url: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RdapInfo {
-    pub allocation: Option<RdapBlockInfo>,
-    pub parent: Option<RdapBlockInfo>,
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GeofeedScope {
-    Direct,
-    Inherited,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GeofeedInfo {
-    pub url: String,
-    pub scope: GeofeedScope,
-    pub matched_prefix: Option<String>,
-    pub country_code: Option<String>,
-    pub region: Option<String>,
-    pub city: Option<String>,
-    pub postal: Option<String>,
-    pub raw_line: Option<String>,
-    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,12 +197,91 @@ pub struct BgpInfo {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TcpProbeKind {
+    Open,
+    Reset,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkProbeInfo {
     pub rdns: Option<String>,
     pub tcp_rtt_ms: Option<u64>,
     pub tcp_probe_port: Option<u16>,
+    pub tcp_probe_kind: Option<TcpProbeKind>,
+    pub open_tcp_ports: Vec<u16>,
+    pub ptr_geo_hint: Option<String>,
     pub tcp_probe_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IpmapInfo {
+    pub country_code: Option<String>,
+    pub country: Option<String>,
+    pub city: Option<String>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub min_rtt_ms: Option<f64>,
+    pub max_distance_km: Option<f64>,
+    pub probe_lat: Option<f64>,
+    pub probe_lon: Option<f64>,
+    pub anycast: Option<bool>,
+    pub num_clusters: Option<usize>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeProtocol {
+    Icmp,
+    Tcp443,
+    Tcp80,
+}
+
+impl ProbeProtocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Icmp => "ICMP",
+            Self::Tcp443 => "TCP:443",
+            Self::Tcp80 => "TCP:80",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Icmp => "icmp",
+            Self::Tcp443 => "tcp443",
+            Self::Tcp80 => "tcp80",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VantageMeasurement {
+    pub city: Option<String>,
+    pub state: Option<String>,
+    pub country_code: String,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub asn: Option<u32>,
+    pub network: Option<String>,
+    pub target_cluster_id: Option<usize>,
+    pub min_rtt_ms: Option<f64>,
+    pub avg_rtt_ms: Option<f64>,
+    pub packet_loss_pct: f64,
+    pub max_physical_km: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveProbeSummary {
+    pub source: String,
+    pub protocol_used: Option<ProbeProtocol>,
+    pub protocols_tried: Vec<ProbeProtocol>,
+    pub probes: Vec<VantageMeasurement>,
+    pub anycast_detected: bool,
+    pub third_location_warning: Option<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,19 +295,25 @@ pub enum VerdictConfidence {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeepVerdict {
     pub confidence: VerdictConfidence,
+    pub is_anycast: bool,
     pub country_code: Option<String>,
     pub country: Option<String>,
+    pub region: Option<String>,
     pub city: Option<String>,
-    pub geofeed_mismatch: bool,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub method: String,
+    pub warning: Option<String>,
     pub summary: String,
     pub explanation: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeepInfo {
-    pub rdap: RdapInfo,
-    pub geofeed: Option<GeofeedInfo>,
+    pub auto_triggered: bool,
     pub bgp: BgpInfo,
+    pub ipmap: Option<IpmapInfo>,
+    pub active_probe: Option<ActiveProbeSummary>,
     pub network: NetworkProbeInfo,
     pub verdict: DeepVerdict,
 }

@@ -33,6 +33,8 @@ fn conflicting_flags_exit_two() {
         .code(2);
 
     iploc_cmd().args(["https://example.com"]).assert().code(2);
+
+    iploc_cmd().args(["--deep", "--no-verify"]).assert().code(2);
 }
 
 #[test]
@@ -77,9 +79,9 @@ fn reads_targets_from_stdin() {
 
 #[test]
 #[ignore = "hits live external APIs; run with cargo test -- --ignored"]
-fn live_smoke_test_conflicting_ip_deep() {
+fn live_smoke_test_conflicting_ip_auto_verify() {
     let assert = iploc_cmd()
-        .args(["--deep", "--json", "108.165.201.139"])
+        .args(["--json", "108.165.201.139"])
         .assert()
         .success();
     let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();

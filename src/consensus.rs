@@ -1,7 +1,12 @@
 use std::collections::HashMap;
 
 use crate::countries::country_name_from_alpha2;
-use crate::model::{Consensus, ConsensusStatus, CountryVote, ProviderResult, RiskFlags};
+use crate::geo::{
+    AUTO_VERIFY_KM, METRO_MERGE_RADIUS_KM, SOFT_CONFLICT_KM, cluster_providers, haversine_km,
+};
+use crate::model::{
+    Consensus, ConsensusStatus, CountryVote, LocationCluster, ProviderResult, RiskFlags,
+};
 
 const PROVIDER_PRIORITY: &[&str] = &[
     "ipinfo",
@@ -19,7 +24,7 @@ const PROVIDER_PRIORITY: &[&str] = &[
     "ip9",
 ];
 
-fn provider_rank(id: &str) -> usize {
+pub fn provider_rank(id: &str) -> usize {
     PROVIDER_PRIORITY
         .iter()
         .position(|&p| p == id)
@@ -52,6 +57,9 @@ pub fn compute_consensus(results: &[ProviderResult]) -> Consensus {
             org,
             flags,
             country_votes: Vec::new(),
+            clusters: Vec::new(),
+            max_distance_km: 0.0,
+            cross_border_metro: false,
             responded,
             queried,
         };
@@ -114,13 +122,9 @@ pub fn compute_consensus(results: &[ProviderResult]) -> Consensus {
         })
     });
 
-    let status = if country_votes.len() == 1 {
-        if responded == 1 {
-            ConsensusStatus::Single
-        } else {
-            ConsensusStatus::Unanimous
-        }
-    } else {
+    let (clusters, max_distance_km) = cluster_providers(&responding, provider_rank);
+
+    let status = if country_votes.len() >= 2 {
         let top = country_votes[0].count;
         let second = country_votes[1].count;
         if top * 2 > responded && top.saturating_sub(second) >= 2 {
@@ -128,41 +132,92 @@ pub fn compute_consensus(results: &[ProviderResult]) -> Consensus {
         } else {
             ConsensusStatus::Conflict
         }
-    };
-
-    if matches!(
-        status,
-        ConsensusStatus::Unanimous | ConsensusStatus::Majority | ConsensusStatus::Single
-    ) {
-        let win_code = &country_votes[0].country_code;
-        let win_country = country_votes[0].country.clone();
-        let voters = &by_country[win_code];
-
-        let city = pick_dominant_city(voters);
-        let region = pick_region(voters, city.as_deref());
-        let timezone =
-            pick_most_frequent(voters.iter().filter_map(|v| v.timezone.as_deref()), voters);
-        let latitude = median_of(voters.iter().filter_map(|v| v.latitude));
-        let longitude = median_of(voters.iter().filter_map(|v| v.longitude));
-
-        Consensus {
-            status,
-            country_code: Some(win_code.clone()),
-            country: Some(win_country),
-            region,
-            city,
-            latitude,
-            longitude,
-            timezone,
-            asn,
-            org,
-            flags,
-            country_votes,
-            responded,
-            queried,
+    } else if responded == 1 {
+        ConsensusStatus::Single
+    } else if clusters.len() >= 2 && max_distance_km >= AUTO_VERIFY_KM {
+        let total_clustered: usize = clusters.iter().map(|c| c.count).sum();
+        let top_c = &clusters[0];
+        let second_c = &clusters[1];
+        if top_c.count * 2 > total_clustered && top_c.count.saturating_sub(second_c.count) >= 2 {
+            ConsensusStatus::Majority
+        } else {
+            ConsensusStatus::RegionalConflict
         }
     } else {
-        Consensus {
+        ConsensusStatus::Unanimous
+    };
+
+    let cross_border_metro =
+        country_votes.len() >= 2 && clusters.len() >= 2 && max_distance_km < METRO_MERGE_RADIUS_KM;
+
+    match status {
+        ConsensusStatus::Unanimous | ConsensusStatus::Majority | ConsensusStatus::Single => {
+            let win_code = &country_votes[0].country_code;
+            let win_country = country_votes[0].country.clone();
+            let voters = &by_country[win_code];
+            let win_cluster: Option<&LocationCluster> =
+                clusters.iter().find(|c| c.country_code == *win_code);
+
+            let city = win_cluster
+                .and_then(|c| c.city.clone())
+                .or_else(|| pick_dominant_city(voters));
+            let region = win_cluster
+                .and_then(|c| c.region.clone())
+                .or_else(|| pick_region(voters, city.as_deref()));
+            let timezone =
+                pick_most_frequent(voters.iter().filter_map(|v| v.timezone.as_deref()), voters);
+            let (latitude, longitude) = match win_cluster {
+                Some(c) if !c.approx_coords => (Some(c.latitude), Some(c.longitude)),
+                _ => (
+                    median_of(voters.iter().filter_map(|v| v.latitude)),
+                    median_of(voters.iter().filter_map(|v| v.longitude)),
+                ),
+            };
+
+            Consensus {
+                status,
+                country_code: Some(win_code.clone()),
+                country: Some(win_country),
+                region,
+                city,
+                latitude,
+                longitude,
+                timezone,
+                asn,
+                org,
+                flags,
+                country_votes,
+                clusters,
+                max_distance_km,
+                cross_border_metro,
+                responded,
+                queried,
+            }
+        }
+        ConsensusStatus::RegionalConflict => {
+            let win_code = &country_votes[0].country_code;
+            let win_country = country_votes[0].country.clone();
+            Consensus {
+                status,
+                country_code: Some(win_code.clone()),
+                country: Some(win_country),
+                region: None,
+                city: None,
+                latitude: None,
+                longitude: None,
+                timezone: None,
+                asn,
+                org,
+                flags,
+                country_votes,
+                clusters,
+                max_distance_km,
+                cross_border_metro,
+                responded,
+                queried,
+            }
+        }
+        _ => Consensus {
             status,
             country_code: None,
             country: None,
@@ -175,10 +230,42 @@ pub fn compute_consensus(results: &[ProviderResult]) -> Consensus {
             org,
             flags,
             country_votes,
+            clusters,
+            max_distance_km,
+            cross_border_metro,
             responded,
             queried,
-        }
+        },
     }
+}
+
+/// Returns true when spatial conflict is large enough to trigger automatic active verification.
+pub fn should_auto_verify(consensus: &Consensus) -> bool {
+    if consensus.clusters.len() < 2 || consensus.max_distance_km < AUTO_VERIFY_KM {
+        return false;
+    }
+    match consensus.status {
+        ConsensusStatus::Conflict | ConsensusStatus::RegionalConflict => true,
+        ConsensusStatus::Majority => {
+            let Some(top) = consensus.clusters.first() else {
+                return false;
+            };
+            consensus.clusters.iter().skip(1).any(|c| {
+                c.count >= 2
+                    && haversine_km(top.latitude, top.longitude, c.latitude, c.longitude)
+                        >= AUTO_VERIFY_KM
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Returns true when Globalping probing is physically meaningful (>= 150 km spread and not a
+/// cross-border metro like Hong Kong vs Shenzhen).
+pub fn should_deep_probe_globalping(consensus: &Consensus) -> bool {
+    consensus.clusters.len() >= 2
+        && consensus.max_distance_km >= SOFT_CONFLICT_KM
+        && !consensus.cross_border_metro
 }
 
 fn pick_dominant_city(voters: &[&ProviderResult]) -> Option<String> {

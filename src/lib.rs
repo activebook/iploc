@@ -13,7 +13,7 @@ use tokio::sync::Semaphore;
 
 use crate::classify::classify_ip;
 use crate::cli::{Cli, IpFamilyFilter, TargetInput, parse_target_token};
-use crate::consensus::compute_consensus;
+use crate::consensus::{compute_consensus, should_auto_verify, should_deep_probe_globalping};
 use crate::deep::{DeepEndpoints, run_deep_verification};
 use crate::discovery::discover_exit_ips;
 use crate::error::IplocError;
@@ -32,6 +32,7 @@ pub mod countries;
 pub mod deep;
 pub mod discovery;
 pub mod error;
+pub mod geo;
 pub mod http;
 pub mod model;
 pub mod providers;
@@ -92,6 +93,8 @@ where
     let deep_timeout_ms = cli.deep_timeout_ms()?;
     let proxy_mode = build_proxy_mode(cli)?;
     let family = cli.family_filter();
+    let proxy_display = active_proxy_display(&proxy_mode);
+    let is_proxied = proxy_display.is_some();
 
     // Validate provider selection before doing any network work.
     let selected_providers: Arc<Vec<Box<dyn GeoProvider>>> =
@@ -124,6 +127,9 @@ where
                     org: None,
                     flags: RiskFlags::default(),
                     country_votes: Vec::new(),
+                    clusters: Vec::new(),
+                    max_distance_km: 0.0,
+                    cross_border_metro: false,
                     responded: 0,
                     queried: 0,
                 },
@@ -136,7 +142,7 @@ where
             IplocReport {
                 schema_version: 1,
                 generated_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                proxy: active_proxy_display(&proxy_mode),
+                proxy: proxy_display,
                 results,
                 notes,
             },
@@ -147,7 +153,7 @@ where
     on_status("Querying GeoIP providers...");
 
     let provider_client = build_http_client(provider_timeout_ms, &proxy_mode, BindFamily::Any)?;
-    let deep_client = if cli.deep {
+    let deep_client = if !cli.no_verify || cli.deep {
         Some(build_http_client(
             deep_timeout_ms,
             &proxy_mode,
@@ -159,6 +165,8 @@ where
 
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TARGETS));
     let deep_endpoints = Arc::new(DeepEndpoints::default());
+    let force_deep = cli.deep;
+    let no_verify = cli.no_verify;
 
     let futures = targets.into_iter().map(|target| {
         let sem = Arc::clone(&sem);
@@ -166,6 +174,7 @@ where
         let client = provider_client.clone();
         let deep_cli = deep_client.clone();
         let endpoints = Arc::clone(&deep_endpoints);
+        let status_cb = &on_status;
         async move {
             let _permit = sem.acquire().await;
             evaluate_target(
@@ -175,6 +184,10 @@ where
                 deep_cli.as_ref(),
                 deep_timeout_ms,
                 &endpoints,
+                force_deep,
+                no_verify,
+                is_proxied,
+                status_cb,
             )
             .await
         }
@@ -194,7 +207,7 @@ where
     let report = IplocReport {
         schema_version: 1,
         generated_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        proxy: active_proxy_display(&proxy_mode),
+        proxy: proxy_display,
         results,
         notes,
     };
@@ -202,14 +215,22 @@ where
     Ok((report, all_public_failed))
 }
 
-async fn evaluate_target(
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_target<F>(
     target: ResolvedTarget,
     provider_client: &reqwest::Client,
     providers: &[Box<dyn GeoProvider>],
     deep_client: Option<&reqwest::Client>,
     deep_timeout_ms: u64,
     endpoints: &DeepEndpoints,
-) -> TargetReport {
+    force_deep: bool,
+    no_verify: bool,
+    is_proxied: bool,
+    on_status: &F,
+) -> TargetReport
+where
+    F: Fn(&str),
+{
     let class = classify_ip(target.ip);
     if !class.is_public() {
         return TargetReport {
@@ -233,6 +254,9 @@ async fn evaluate_target(
                 org: None,
                 flags: RiskFlags::default(),
                 country_votes: Vec::new(),
+                clusters: Vec::new(),
+                max_distance_km: 0.0,
+                cross_border_metro: false,
                 responded: 0,
                 queried: 0,
             },
@@ -244,10 +268,30 @@ async fn evaluate_target(
     let provider_results = lookup_all(provider_client, providers, target.ip).await;
     let consensus = compute_consensus(&provider_results);
 
-    let deep = if let Some(d_client) = deep_client {
+    let auto_verify =
+        !no_verify && (should_auto_verify(&consensus) || consensus.cross_border_metro);
+    let should_run_verify = force_deep || auto_verify;
+
+    let deep = if should_run_verify && let Some(d_client) = deep_client {
+        if auto_verify && !force_deep {
+            on_status("Conflict detected — running active latency & BGP adjudication...");
+        } else {
+            on_status("Running deep verification (Globalping, IPmap, BGP, local RTT)...");
+        }
+        let run_globalping = should_deep_probe_globalping(&consensus);
+        let auto_triggered = !force_deep && auto_verify;
         Some(
-            run_deep_verification(d_client, target.ip, &consensus, deep_timeout_ms, endpoints)
-                .await,
+            run_deep_verification(
+                d_client,
+                target.ip,
+                &consensus,
+                deep_timeout_ms,
+                endpoints,
+                run_globalping,
+                auto_triggered,
+                is_proxied,
+            )
+            .await,
         )
     } else {
         None
